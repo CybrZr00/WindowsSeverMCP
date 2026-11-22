@@ -22,7 +22,32 @@ public static class ToolPolicy
     /// Tier resolution order: configured override, then <see cref="RiskTierAttribute"/>, then the
     /// MCP read-only annotation. Anything else is treated as Destructive (fail closed).
     /// </summary>
-    public static RiskTier ResolveTier(string toolName, IMcpServerPrimitive? primitive, PolicyOptions options)
+    public static RiskTier ResolveTier(
+        string toolName,
+        IMcpServerPrimitive? primitive,
+        PolicyOptions options,
+        IEnumerable<KeyValuePair<string, System.Text.Json.JsonElement>>? arguments = null)
+    {
+        var tier = BaseTier(toolName, primitive, options);
+
+        // Argument-driven escalation (e.g. revealSecrets=true) applies even on top of an override.
+        if (primitive is not null && arguments is not null)
+        {
+            foreach (var escalation in primitive.Metadata.OfType<EscalateTierAttribute>())
+            {
+                var flagged = arguments.Any(a => string.Equals(a.Key, escalation.Argument, StringComparison.OrdinalIgnoreCase)
+                                                 && a.Value.ValueKind == System.Text.Json.JsonValueKind.True);
+                if (flagged && escalation.Tier > tier)
+                {
+                    tier = escalation.Tier;
+                }
+            }
+        }
+
+        return tier;
+    }
+
+    private static RiskTier BaseTier(string toolName, IMcpServerPrimitive? primitive, PolicyOptions options)
     {
         if (options.TierOverrides.TryGetValue(toolName, out var overridden))
         {

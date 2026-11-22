@@ -49,6 +49,21 @@ public sealed class ToolCatalogTests
         Assert.False(string.IsNullOrWhiteSpace(method.GetCustomAttribute<System.ComponentModel.DescriptionAttribute>()?.Description), $"{toolName} needs a [Description].");
     }
 
+    [Theory]
+    [MemberData(nameof(AllTools))]
+    public void Dry_run_tools_are_ones_that_can_need_approval(string toolName)
+    {
+        var (method, _) = Find(toolName);
+        if (method.GetCustomAttribute<WindowsServerMcp.Core.Approvals.ApprovalPreviewAttribute>() is null)
+        {
+            return;
+        }
+
+        var tier = method.GetCustomAttribute<RiskTierAttribute>()!.Tier;
+        Assert.True(tier >= RiskTier.Write || method.GetCustomAttributes<EscalateTierAttribute>().Any(),
+            $"{toolName} is marked [ApprovalPreview] but can never require approval.");
+    }
+
     [Fact]
     public void Tool_names_are_unique() =>
         Assert.Equal(Tools().Count(), Tools().Select(t => t.Attribute.Name ?? t.Method.Name).Distinct().Count());

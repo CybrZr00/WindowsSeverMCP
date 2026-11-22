@@ -17,6 +17,9 @@ public static class WindowsToolsRegistration
         services.AddSingleton<WindowsServiceManager>();
         services.AddSingleton<ServiceGuard>();
         services.AddSingleton<Certificates.CertificateStoreReader>();
+        services.AddSingleton<Files.FileAccessPolicy>();
+        services.AddSingleton<Files.BackupStore>();
+        services.AddScoped<Files.FileTools>(); // also used by ConfigTools for the shared write path
 
         services.AddSingleton<IHealthContributor, SystemHealthContributor>();
         services.AddSingleton<IHealthContributor, ServicesHealthContributor>();

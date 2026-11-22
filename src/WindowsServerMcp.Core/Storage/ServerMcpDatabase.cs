@@ -56,6 +56,39 @@ public sealed class ServerMcpDatabase
         );
         CREATE INDEX ix_pairing_created ON pairing_sessions (created_utc);
         """,
+
+        // 2: approvals for Write/Destructive calls
+        """
+        CREATE TABLE approvals (
+            id                 TEXT PRIMARY KEY,
+            code               TEXT NOT NULL,
+            device_id          TEXT NOT NULL,
+            device_name        TEXT NOT NULL,
+            owner_sub          TEXT NOT NULL,
+            owner_name         TEXT NOT NULL,
+            client_ip          TEXT,
+            tool               TEXT NOT NULL,
+            tier               TEXT NOT NULL,
+            arguments_hash     TEXT NOT NULL,
+            arguments_summary  TEXT NOT NULL,
+            title              TEXT NOT NULL,
+            summary            TEXT NOT NULL,
+            details            TEXT,
+            precondition       TEXT,
+            created_utc        TEXT NOT NULL,
+            expires_utc        TEXT NOT NULL,
+            status             TEXT NOT NULL,
+            decided_utc        TEXT,
+            decided_by_sub     TEXT,
+            decided_by_name    TEXT,
+            decided_amr        TEXT,
+            consumed_utc       TEXT,
+            outcome            TEXT,
+            denial_reported    INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX ix_approvals_lookup ON approvals (device_id, tool, arguments_hash, created_utc);
+        CREATE INDEX ix_approvals_created ON approvals (created_utc);
+        """,
     ];
 
     private readonly string _connectionString;

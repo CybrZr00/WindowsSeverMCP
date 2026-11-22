@@ -25,8 +25,23 @@ public static class ServerMcpOptionsDefaults
         "wuauserv", "UsoSvc", "WaaSMedicSvc", "clr_optimization_*", "ShellHWDetection", "Spooler", "DoSvc", "InstallService",
     ];
 
+    public static readonly IReadOnlyList<string> AllowedRoots = [@"%SystemDrive%\inetpub"];
+
+    /// <summary>Private keys and key containers: never read or written by the file tools.</summary>
+    public static readonly IReadOnlyList<string> DeniedPatterns = ["*.pfx", "*.p12", "*.key", "*.pem", "*.snk", "*.pvk", "*.kdbx"];
+
     public static void Apply(ServerMcpOptions options)
     {
+        if (options.Files.AllowedRoots.Count == 0)
+        {
+            options.Files.AllowedRoots.AddRange(AllowedRoots);
+        }
+
+        if (options.Files.DeniedPatterns.Count == 0)
+        {
+            options.Files.DeniedPatterns.AddRange(DeniedPatterns);
+        }
+
         if (options.Policy.ApprovalRequiredTiers.Count == 0)
         {
             options.Policy.ApprovalRequiredTiers.AddRange(ApprovalRequiredTiers);

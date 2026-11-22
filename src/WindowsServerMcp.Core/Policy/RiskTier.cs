@@ -22,3 +22,15 @@ public sealed class RiskTierAttribute(RiskTier tier) : Attribute
 {
     public RiskTier Tier { get; } = tier;
 }
+
+/// <summary>
+/// Raises a tool's tier when a boolean argument is true, e.g. <c>fs_read</c> with
+/// <c>revealSecrets=true</c> becomes a Write-tier call that needs approval.
+/// </summary>
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = true, Inherited = false)]
+public sealed class EscalateTierAttribute(string argument, RiskTier tier) : Attribute
+{
+    public string Argument { get; } = argument;
+
+    public RiskTier Tier { get; } = tier;
+}

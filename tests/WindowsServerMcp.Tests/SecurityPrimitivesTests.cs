@@ -109,6 +109,22 @@ public sealed class ToolArgumentsTests
     }
 
     [Fact]
+    public void Setting_paths_stay_readable_but_secret_settings_and_content_are_masked()
+    {
+        var plain = ToolArguments.Summarize(Args("""{"key":"Logging:LogLevel:Default","value":"\"Debug\"","path":"D:\\Sites\\a.json"}"""));
+        Assert.Contains("key=Logging:LogLevel:Default", plain, StringComparison.Ordinal);
+        Assert.Contains("value=\"Debug\"", plain, StringComparison.Ordinal);
+
+        var secret = ToolArguments.Summarize(Args("""{"key":"Smtp:Password","value":"\"hunter2\""}"""));
+        Assert.Contains("key=Smtp:Password", secret, StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", secret, StringComparison.Ordinal);
+
+        var content = ToolArguments.Summarize(Args("""{"path":"C:\\x.json","content":"{ \"ApiKey\": \"sk_live_123\", \"Name\": \"shop\" }"}"""));
+        Assert.DoesNotContain("sk_live_123", content, StringComparison.Ordinal);
+        Assert.Contains("shop", content, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Null_and_empty_arguments_are_equivalent()
     {
         Assert.Equal("{}", ToolArguments.Canonicalize(null));

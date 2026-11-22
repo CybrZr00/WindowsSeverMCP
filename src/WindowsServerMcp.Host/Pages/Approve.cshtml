@@ -1,0 +1,74 @@
+@page "/approve/{id}"
+@model ApproveModel
+@using WindowsServerMcp.Core.Approvals
+@{
+    ViewData["Title"] = "Approve an action";
+    var a = Model.Approval!;
+    var statusClass = Model.Status switch
+    {
+        ApprovalStatus.Pending => "warn",
+        ApprovalStatus.Approved or ApprovalStatus.Consumed => "ok",
+        _ => "bad",
+    };
+}
+<div class="panel">
+    <h1>@a.Title</h1>
+    @if (Model.Message is { } message)
+    {
+        <div class="message">@message</div>
+    }
+    <p>
+        <strong class="@(a.Tier == WindowsServerMcp.Core.Policy.RiskTier.Destructive ? "bad" : "warn")">@a.Tier action</strong>
+        · code <code>@a.Code</code>
+        · status <strong class="@statusClass">@Model.Status.ToString().ToLowerInvariant()</strong>
+    </p>
+    <p>@a.Summary</p>
+
+    @if (a.Details is { Length: > 0 } details)
+    {
+        <h2>What will change</h2>
+        <pre>@details</pre>
+    }
+
+    <h2>Request</h2>
+    <table>
+        <tr><th>Tool</th><td><code>@a.Tool</code></td></tr>
+        <tr><th>Arguments</th><td class="mono" style="background:none;padding:0">@a.ArgumentsSummary</td></tr>
+        <tr><th>Device</th><td>@a.DeviceName <span class="muted">(@a.DeviceId) from @a.ClientIp</span></td></tr>
+        <tr><th>Paired by</th><td>@a.OwnerName</td></tr>
+        <tr><th>Requested</th><td>@a.CreatedUtc.ToLocalTime().ToString("g")</td></tr>
+        <tr><th>@(Model.Status == ApprovalStatus.Approved ? "Usable until" : "Expires")</th><td>@a.ExpiresUtc.ToLocalTime().ToString("g")</td></tr>
+        @if (a.DecidedByName is not null)
+        {
+            <tr><th>Decided</th><td>@a.DecidedByName at @a.DecidedUtc?.ToLocalTime().ToString("g") <span class="muted">(sign-in: @a.DecidedAmr)</span></td></tr>
+        }
+        @if (a.Outcome is not null)
+        {
+            <tr><th>Outcome</th><td class="mono" style="background:none;padding:0">@a.Outcome</td></tr>
+        }
+    </table>
+
+    @if (a.IsDevelopmentKey)
+    {
+        <p class="muted">Requested with a loopback-only development key, so any administrator may decide it.</p>
+    }
+
+    @if (Model.Problem is { } problem)
+    {
+        <div class="message">@problem</div>
+    }
+
+    @if (Model.CanDecide)
+    {
+        <div class="row" style="margin-top:16px">
+            @if (Model.CanApprove)
+            {
+                <form method="post" asp-page-handler="Approve"><button type="submit">Approve</button></form>
+            }
+            <form method="post" asp-page-handler="Deny"><button type="submit" class="danger">Deny</button></form>
+        </div>
+        <p class="muted">Approving lets the agent run exactly this call once. Changed arguments need a new approval, and the call is refused if the target changes in the meantime.</p>
+    }
+
+    <p class="muted">You signed in with: @(Model.SignInMethods.Count == 0 ? "(the STS reported no methods)" : string.Join(", ", Model.SignInMethods)).</p>
+</div>

@@ -24,7 +24,8 @@ public sealed record AuditEntry(
     string ArgumentsHash,
     string ArgumentsSummary,
     long DurationMs,
-    string? Detail);
+    string? Detail,
+    string? ApprovalId = null);
 
 /// <summary>Destination for audit entries. Every registered sink receives every entry.</summary>
 public interface IAuditSink
@@ -50,11 +51,11 @@ public sealed partial class LoggingAuditSink(ILoggerFactory loggerFactory) : IAu
 
         // Enums go in as strings so the log reads "Read Succeeded", not JSON-quoted values.
         LogEntry(_logger, level, entry.Tool, entry.Tier.ToString(), entry.Outcome.ToString(), entry.DeviceName, entry.DeviceId, entry.User, entry.ClientIp,
-            entry.DurationMs, entry.ArgumentsHash[..16], entry.ArgumentsSummary, entry.Detail ?? string.Empty);
+            entry.DurationMs, entry.ArgumentsHash[..16], entry.ArgumentsSummary, entry.Detail ?? string.Empty, entry.ApprovalId ?? "-");
         return ValueTask.CompletedTask;
     }
 
-    [LoggerMessage(Message = "AUDIT {Tool} {Tier} {Outcome} by {User} on {DeviceName} ({DeviceId}) from {ClientIp} in {DurationMs} ms | args#{ArgumentsHash} {ArgumentsSummary} | {Detail}")]
+    [LoggerMessage(Message = "AUDIT {Tool} {Tier} {Outcome} by {User} on {DeviceName} ({DeviceId}) from {ClientIp} in {DurationMs} ms | args#{ArgumentsHash} {ArgumentsSummary} | approval {ApprovalId} | {Detail}")]
     private static partial void LogEntry(ILogger logger, LogLevel level, string tool, string tier, string outcome, string? deviceName,
-        string? deviceId, string? user, string? clientIp, long durationMs, string argumentsHash, string argumentsSummary, string detail);
+        string? deviceId, string? user, string? clientIp, long durationMs, string argumentsHash, string argumentsSummary, string detail, string approvalId);
 }

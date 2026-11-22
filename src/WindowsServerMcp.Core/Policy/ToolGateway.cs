@@ -12,9 +12,10 @@ using WindowsServerMcp.Core.Security;
 namespace WindowsServerMcp.Core.Policy;
 
 /// <summary>
-/// The single call-tool filter: resolves the risk tier, applies policy, runs the tool and
-/// writes one audit entry for every outcome, including blocked calls. Doing all of it in one
-/// filter means a blocked call is always audited, whatever order other filters run in.
+/// The single call-tool filter: resolves the risk tier, applies policy (including approvals), runs
+/// the tool and writes one audit entry for every outcome, including blocked calls and failed
+/// previews. Doing all of it in one filter means nothing reaches a tool unaudited, whatever order
+/// other filters run in.
 /// </summary>
 public static partial class ToolGateway
 {
@@ -28,8 +29,9 @@ public static partial class ToolGateway
 
             var toolName = context.Params?.Name ?? "(unknown)";
             var arguments = context.Params?.Arguments;
-            var tier = ToolPolicy.ResolveTier(toolName, context.MatchedPrimitive, options.Policy);
+            var tier = ToolPolicy.ResolveTier(toolName, context.MatchedPrimitive, options.Policy, arguments);
             var stopwatch = Stopwatch.StartNew();
+            string? approvalId = null;
 
             async ValueTask AuditAsync(AuditOutcome outcome, string? detail)
             {
@@ -45,7 +47,8 @@ public static partial class ToolGateway
                     ToolArguments.Hash(arguments),
                     ToolArguments.Summarize(arguments),
                     stopwatch.ElapsedMilliseconds,
-                    detail);
+                    detail,
+                    approvalId);
 
                 foreach (var sink in sinks)
                 {
@@ -67,30 +70,44 @@ public static partial class ToolGateway
                 return ErrorResult(decision.Reason!);
             }
 
-            if (decision.Verdict == PolicyVerdict.RequiresApproval)
-            {
-                var gate = services.GetService<IApprovalGate>();
-                if (gate is null)
-                {
-                    const string notYet = "The approval workflow is not enabled in this build, so this action cannot run yet.";
-                    await AuditAsync(AuditOutcome.Blocked, notYet);
-                    return ErrorResult($"{decision.Reason} {notYet}");
-                }
-
-                var pending = await gate.RequestApprovalAsync(context, tier, cancellationToken);
-                await AuditAsync(AuditOutcome.ApprovalRequired, pending.Detail);
-                return pending.Result;
-            }
-
+            var gate = services.GetService<IApprovalGate>();
             try
             {
+                if (decision.Verdict == PolicyVerdict.RequiresApproval)
+                {
+                    if (gate is null)
+                    {
+                        const string notYet = "The approval workflow is not enabled in this build, so this action cannot run yet.";
+                        await AuditAsync(AuditOutcome.Blocked, notYet);
+                        return ErrorResult($"{decision.Reason} {notYet}");
+                    }
+
+                    var gated = await gate.AuthorizeAsync(context, tier, next, cancellationToken);
+                    approvalId = gated.ApprovalId;
+                    if (!gated.Proceed)
+                    {
+                        await AuditAsync(gated.AuditOutcome, gated.Detail);
+                        return gated.Result!;
+                    }
+                }
+
                 var result = await next(context, cancellationToken);
                 await AuditAsync(result.IsError == true ? AuditOutcome.Failed : AuditOutcome.Succeeded, result.IsError == true ? FirstText(result) : null);
+                if (approvalId is not null)
+                {
+                    gate?.RecordOutcome(approvalId, result);
+                }
+
                 return result;
             }
             catch (McpException ex)
             {
                 await AuditAsync(AuditOutcome.Failed, SecretRedactor.RedactConnectionString(ex.Message));
+                if (approvalId is not null)
+                {
+                    gate?.RecordOutcome(approvalId, ErrorResult(ex.Message));
+                }
+
                 throw;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -103,6 +120,11 @@ public static partial class ToolGateway
                 LogToolFailure(logger, ex, toolName);
                 var message = SecretRedactor.RedactConnectionString($"{ex.GetType().Name}: {ex.Message}");
                 await AuditAsync(AuditOutcome.Failed, message);
+                if (approvalId is not null)
+                {
+                    gate?.RecordOutcome(approvalId, ErrorResult(message));
+                }
+
                 return ErrorResult(message);
             }
         };
@@ -126,14 +148,22 @@ public static partial class ToolGateway
     private static partial void LogToolFailure(ILogger logger, Exception exception, string tool);
 }
 
-/// <summary>Outcome of asking for approval: the result returned to the agent, plus a note for the audit log.</summary>
-public sealed record ApprovalRequest(CallToolResult Result, string? Detail);
+/// <summary>What the gate decided: run the tool now (under an approval), or return <see cref="Result"/> instead.</summary>
+public sealed record ApprovalDecision(bool Proceed, CallToolResult? Result, string? ApprovalId, string? Detail, AuditOutcome AuditOutcome)
+{
+    public static ApprovalDecision Run(string approvalId, string detail) => new(true, null, approvalId, detail, AuditOutcome.Succeeded);
 
-/// <summary>
-/// Creates a pending approval for a Write or Destructive call (Phase 4). Until an
-/// implementation is registered, those tiers are blocked outright.
-/// </summary>
+    public static ApprovalDecision Stop(CallToolResult result, AuditOutcome outcome, string? approvalId, string detail) => new(false, result, approvalId, detail, outcome);
+}
+
+/// <summary>Gates Write/Destructive calls behind a person's approval. Without one registered, those tiers are blocked outright.</summary>
 public interface IApprovalGate
 {
-    ValueTask<ApprovalRequest> RequestApprovalAsync(RequestContext<CallToolRequestParams> context, RiskTier tier, CancellationToken cancellationToken);
+    ValueTask<ApprovalDecision> AuthorizeAsync(
+        RequestContext<CallToolRequestParams> context,
+        RiskTier tier,
+        McpRequestHandler<CallToolRequestParams, CallToolResult> invokeTool,
+        CancellationToken cancellationToken);
+
+    void RecordOutcome(string approvalId, CallToolResult result);
 }

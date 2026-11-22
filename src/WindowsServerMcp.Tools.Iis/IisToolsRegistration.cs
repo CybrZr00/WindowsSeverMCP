@@ -12,6 +12,7 @@ public static class IisToolsRegistration
         services.AddSingleton<IisManager>();
         services.AddSingleton<IisLogReader>();
         services.AddSingleton<IHealthContributor, IisHealthContributor>();
+        services.AddSingleton<WindowsServerMcp.Core.Configuration.IFileRootProvider, IisFileRootProvider>();
         return services;
     }
 }

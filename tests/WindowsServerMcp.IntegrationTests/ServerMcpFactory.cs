@@ -155,6 +155,19 @@ public sealed class TestTools
     [McpServerTool(Name = "test_untiered"), Description("test")]
     public static string Untiered() => "untiered ok";
 
+    /// <summary>A Write tool with no dry-run support: it must never run before approval.</summary>
+    private static int _countingRuns;
+
+    public static int CountingRuns => Volatile.Read(ref _countingRuns);
+
+    [McpServerTool(Name = "test_write_counting"), Description("test")]
+    [RiskTier(RiskTier.Write)]
+    public static string WriteCounting(string label)
+    {
+        Interlocked.Increment(ref _countingRuns);
+        return $"ran {label}";
+    }
+
     [McpServerTool(Name = "test_throws", ReadOnly = true), Description("test")]
     [RiskTier(RiskTier.Read)]
     public static string Throws() => throw new InvalidOperationException("boom Password=hunter2");

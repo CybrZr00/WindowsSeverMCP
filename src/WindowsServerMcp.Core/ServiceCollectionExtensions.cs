@@ -5,7 +5,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using WindowsServerMcp.Core.Approvals;
 using WindowsServerMcp.Core.Audit;
+using WindowsServerMcp.Core.Policy;
 using WindowsServerMcp.Core.Configuration;
 using WindowsServerMcp.Core.Hosting;
 using WindowsServerMcp.Core.Network;
@@ -59,6 +61,12 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<DeviceRevalidationService>();
         services.AddHostedService(sp => sp.GetRequiredService<DeviceRevalidationService>());
         services.TryAddSingleton<RequestContextUser>();
+
+        // Approvals for Write/Destructive calls
+        services.TryAddSingleton<ApprovalStore>();
+        services.TryAddSingleton<ApprovalService>();
+        services.TryAddSingleton<IApprovalGate>(sp => sp.GetRequiredService<ApprovalService>());
+        services.TryAddScoped<ToolActionContext>();
 
         // Authentication: paired device keys, falling back to loopback-only dev keys
         services.TryAddSingleton<DevKeyValidator>();

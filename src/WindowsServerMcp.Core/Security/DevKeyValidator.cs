@@ -11,6 +11,9 @@ namespace WindowsServerMcp.Core.Security;
 /// </summary>
 public sealed class DevKeyValidator(IOptionsMonitor<ServerMcpOptions> options) : IDeviceKeyValidator
 {
+    /// <summary>Owner subject of development keys (there is no STS user behind them).</summary>
+    public const string DevSubject = "dev";
+
     public ValueTask<DeviceKeyValidationResult> ValidateAsync(string key, IPAddress? remoteIp, CancellationToken cancellationToken)
     {
         if (remoteIp is null || !IPAddress.IsLoopback(remoteIp))
@@ -34,7 +37,7 @@ public sealed class DevKeyValidator(IOptionsMonitor<ServerMcpOptions> options) :
         var identity = new DeviceIdentity(
             DeviceId: "dev-" + hash[..8],
             DeviceName: "development key",
-            OwnerSubject: "dev",
+            OwnerSubject: DevSubject,
             OwnerName: Environment.UserName,
             Roles: [options.CurrentValue.Auth.RequiredRole]);
 

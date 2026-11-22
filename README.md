@@ -15,7 +15,7 @@ The full design and phase plan is in [docs/plan.md](docs/plan.md).
 | 1 | Device-flow pairing against the STS, device store, daily re-check, `/devices` page, encrypted secret store | **done** |
 | 2 | Services, event logs, CPU/memory/disks, `server_health` | **done** |
 | 3 | IIS sites, app pools, worker processes, W3C logs, ASP.NET Core stdout, config, certificates | **done** |
-| 4 | Approval page (fresh STS login), file/config read and edit with backups | planned |
+| 4 | Approvals (fresh STS login with 2FA), file and config read/edit with diffs and backups | **done** |
 | 5 | SQL (ScriptDom-classified, approval-gated writes) | planned |
 | 6 | Server-side browser (Playwright) | planned |
 | 7 | PowerShell, scheduled tasks, desktop automation (WindowsMCP parity) | planned |
@@ -46,19 +46,41 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   disabled, the grant is revoked, or the role is removed, the device is revoked. An STS outage only
   defers the check.
 - **Device management.** `/devices` lists and revokes devices. It needs a fresh STS sign-in
-  (`prompt=login`) by someone with the role. Pairings and revocations are written to the
-  Windows Application log (source `WindowsServerMcp`, events 1001-1004).
+  (`prompt=login`) by someone with the role. Pairings, revocations, approvals and denials are written
+  to the Windows Application log (source `WindowsServerMcp`, events 1001-1006).
 - **Risk tiers.** Every tool declares one of four tiers, and a unit test enforces that:
 
   | Tier | Examples | Default policy |
   |---|---|---|
   | Read | `server_health`, `services_list`, `iis_logs_summary` | runs |
   | Operate | `service_restart`, `iis_app_pool_recycle` | runs, audited |
-  | Write | `service_set_start_type`, config edits, SQL writes | needs approval (blocked until Phase 4) |
-  | Destructive | deletes, `DROP`, arbitrary PowerShell | needs approval (blocked until Phase 4) |
+  | Write | `config_set_json_value`, `fs_write`, `service_set_start_type`, `fs_read` with `revealSecrets` | needs approval |
+  | Destructive | `fs_delete`, and later `DROP` or arbitrary PowerShell | needs approval |
 
   A tool without a tier is treated as Destructive. `ServerMcp:Policy` adds a read-only kill switch,
   per-tool overrides and a disabled-tools list.
+- **Approvals.** The first call to a Write or Destructive tool changes nothing:
+  1. The server dry-runs the tool (only tools built to dry-run; any other tool is never run early)
+     and freezes the preview, usually a diff, together with a hash of the arguments.
+  2. The agent gets an approval link and hands it to you.
+  3. At `/approve/{id}` you see exactly what will change. Approving needs all of the following:
+     - an STS login made within the last 5 minutes;
+     - your own account (the person who paired the device);
+     - a sign-in the STS reports as 2FA (`amr` = `mfa`).
+
+     Deny always works.
+  4. The agent then repeats the identical call, and it runs once. Different arguments need a new
+     approval. If the target changed after the preview, the call is refused.
+- **Files.** The file tools only reach these folders:
+  - IIS site folders and log folders;
+  - `%SystemDrive%\inetpub`;
+  - `ServerMcp:Files:AllowedRoots`.
+
+  Paths are checked after resolving junctions and symlinks. UNC paths, device paths and alternate data
+  streams are refused, and so are private-key files (`*.pfx`, `*.key`, …) and the MCP's own folders.
+  Secrets are masked when files are read. Every change keeps the file's encoding, BOM and line
+  endings, is written atomically, must still parse (JSON/XML), and is backed up under
+  `App_Data\backups` first.
 - **Self-protection.** The server will not stop W3SVC or WAS while hosted in IIS, or its own service
   when running as a Windows service. It will not stop or recycle its own app pool or site, or touch
   services in `ProtectedServices`.
@@ -66,10 +88,15 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   records the device, the user, the client IP, the tier, the outcome, the duration and a hash of the
   arguments. Secret-looking argument values are masked.
 
-## Tools (28)
+## Tools (41)
 
 - **Health:** `server_health` (start here)
-- **Devices:** `devices_list`
+- **Devices and approvals:** `devices_list`, `approval_wait`
+- **Files:**
+  - Read: `fs_list`, `fs_read`, `fs_tail`, `fs_search`
+  - Change: `fs_write`, `fs_replace_text`, `fs_delete`
+  - Backups: `backups_list`, `backup_restore`
+- **Config:** `config_read`, `config_set_json_value`, `appsettings_effective`
 - **System:** `server_info`, `system_resources`, `processes_top`, `certificates_list`
 - **Services:** `services_list`, `service_get`, `service_start`, `service_stop`, `service_restart`, `service_set_start_type`
 - **Event logs:** `eventlog_summary`, `eventlog_query`, `eventlog_list_logs`

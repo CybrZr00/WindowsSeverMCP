@@ -15,6 +15,8 @@ public sealed partial class SecurityEventLog(ILoggerFactory loggerFactory)
     public const int DeviceRevoked = 1002;
     public const int PairingRefused = 1003;
     public const int RevalidationRevoked = 1004;
+    public const int ActionApproved = 1005;
+    public const int ActionDenied = 1006;
 
     private readonly ILogger _logger = loggerFactory.CreateLogger(LoggingAuditSink.Category);
     private readonly Lazy<bool> _sourceRegistered = new(() =>

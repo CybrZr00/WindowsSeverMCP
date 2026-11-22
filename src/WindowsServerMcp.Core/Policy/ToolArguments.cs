@@ -38,13 +38,27 @@ public static class ToolArguments
     public static string Hash(IEnumerable<KeyValuePair<string, JsonElement>>? arguments) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Canonicalize(arguments))));
 
-    /// <summary>Short, redacted, human-readable rendering for audit logs.</summary>
+    /// <summary>Arguments that name a thing (a setting path, a file) rather than hold a value, so their text is never a secret.</summary>
+    private static readonly HashSet<string> NamingArguments = new(StringComparer.OrdinalIgnoreCase) { "key", "path", "name", "pattern", "filePattern", "site", "application", "log" };
+
+    /// <summary>Arguments that carry the value for a <c>key</c>/<c>name</c> argument.</summary>
+    private static readonly HashSet<string> ValueArguments = new(StringComparer.OrdinalIgnoreCase) { "value", "newValue", "newText" };
+
+    /// <summary>
+    /// Short, redacted, human-readable rendering for audit logs and approval records. Values are
+    /// masked when their argument name looks secret, when they set a secret-looking key
+    /// (key=Smtp:Password, value=…), and secrets inside text such as file content are masked too.
+    /// </summary>
     public static string Summarize(IEnumerable<KeyValuePair<string, JsonElement>>? arguments)
     {
         if (arguments is null || !arguments.Any())
         {
             return string.Empty;
         }
+
+        var setsSecret = arguments.Any(a => (a.Key.Equals("key", StringComparison.OrdinalIgnoreCase) || a.Key.Equals("name", StringComparison.OrdinalIgnoreCase))
+                                            && a.Value.ValueKind == JsonValueKind.String
+                                            && SecretRedactor.IsSecretName(LastSegment(a.Value.GetString())));
 
         var builder = new StringBuilder();
         foreach (var (name, value) in arguments.OrderBy(a => a.Key, StringComparer.Ordinal))
@@ -55,7 +69,9 @@ public static class ToolArguments
             }
 
             var text = value.ValueKind == JsonValueKind.String ? value.GetString() ?? string.Empty : value.GetRawText();
-            text = SecretRedactor.RedactValue(name, text);
+            text = NamingArguments.Contains(name) ? text
+                : SecretRedactor.IsSecretName(name) || (setsSecret && ValueArguments.Contains(name)) ? SecretRedactor.Mask
+                : SecretRedactor.RedactText(text);
             if (text.Length > MaxValueChars)
             {
                 text = string.Concat(text.AsSpan(0, MaxValueChars), "…");
@@ -72,6 +88,8 @@ public static class ToolArguments
 
         return builder.ToString();
     }
+
+    private static string? LastSegment(string? key) => key?.Split(':', '/').LastOrDefault(s => s.Length > 0);
 
     private static void WriteCanonical(Utf8JsonWriter writer, JsonElement element)
     {

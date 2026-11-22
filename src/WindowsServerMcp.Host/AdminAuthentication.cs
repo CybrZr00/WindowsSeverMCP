@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
@@ -20,6 +21,12 @@ namespace WindowsServerMcp.Host;
 /// re-checking <c>max_age</c>, and since the login always finishes at least a second after it
 /// started, <c>max_age=0</c> sends the user back to the login page forever.
 /// </remarks>
+internal static class AdminClaims
+{
+    public const string AuthTime = "smcp_auth_time";
+    public const string Amr = "smcp_amr";
+}
+
 internal static partial class AdminAuthentication
 {
     public const string CookieScheme = "AdminCookie";
@@ -81,13 +88,29 @@ internal static partial class AdminAuthentication
                 options.Events.OnTokenValidated = context =>
                 {
                     var time = context.HttpContext.RequestServices.GetRequiredService<TimeProvider>();
-                    if (!IsFreshSignIn(context.Principal?.FindFirst("auth_time")?.Value, time.GetUtcNow(), FreshSignInWindow))
+                    var authTime = context.Principal?.FindFirst("auth_time")?.Value;
+                    if (!IsFreshSignIn(authTime, time.GetUtcNow(), FreshSignInWindow))
                     {
                         var failure = new AuthenticationFailureException("The STS did not report a fresh sign-in (auth_time is missing or older than 5 minutes).");
                         failure.Data["error"] = "stale_login";
                         context.Fail(failure);
+                        return Task.CompletedTask;
                     }
 
+                    // Keep auth_time and amr under our own names: approvals check them at decision time,
+                    // and the handler's claim actions may drop or remap the standard ones.
+                    var identity = (ClaimsIdentity)context.Principal!.Identity!;
+                    identity.AddClaim(new Claim(AdminClaims.AuthTime, authTime!));
+                    var amr = context.Principal.FindAll("amr").Select(c => c.Value).ToList();
+                    foreach (var method in amr)
+                    {
+                        identity.AddClaim(new Claim(AdminClaims.Amr, method));
+                    }
+
+                    var logger = context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(AdminAuthentication));
+                    // The id_token may carry only sub; name arrives later from userinfo.
+                    var who = context.Principal.FindFirst("name")?.Value ?? context.Principal.FindFirst("preferred_username")?.Value ?? context.Principal.FindFirst("sub")?.Value ?? "(unknown)";
+                    LogSignedIn(logger, who, amr.Count == 0 ? "(none)" : string.Join(",", amr));
                     return Task.CompletedTask;
                 };
                 options.Events.OnRemoteFailure = context =>
@@ -112,8 +135,19 @@ internal static partial class AdminAuthentication
         return services;
     }
 
+    /// <summary>Seconds-since-epoch of the STS login, and the authentication methods it reported.</summary>
+    public static DateTimeOffset? SignedInAt(ClaimsPrincipal user) =>
+        long.TryParse(user.FindFirst(AdminClaims.AuthTime)?.Value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var seconds)
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+            : null;
+
+    public static IReadOnlyList<string> AuthenticationMethods(ClaimsPrincipal user) => user.FindAll(AdminClaims.Amr).Select(c => c.Value).ToList();
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Admin sign-in through the STS failed")]
     private static partial void LogSignInFailed(ILogger logger, Exception? exception);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Admin sign-in for {Name}; the STS reported authentication methods (amr): {Amr}")]
+    private static partial void LogSignedIn(ILogger logger, string name, string amr);
 
     /// <summary>Authority, client id and secret come from ServerMcp:Sts and the secret store at run time.</summary>
     private sealed class ConfigureStsOpenIdConnect(IOptions<ServerMcpOptions> options, ISecretStore secrets) : IConfigureNamedOptions<OpenIdConnectOptions>

@@ -110,12 +110,13 @@ public sealed class PipelineTests : IClassFixture<ServerMcpFactory>
         Assert.Equal("operate ok", Text(await client.CallToolAsync("test_operate", cancellationToken: ct)));
 
         var write = await client.CallToolAsync("test_write", cancellationToken: ct);
-        Assert.True(write.IsError);
-        Assert.Contains("needs your approval", Text(write), StringComparison.Ordinal);
+        Assert.NotEqual(true, write.IsError);
+        Assert.StartsWith("NOT RUN YET", Text(write), StringComparison.Ordinal);
+        Assert.Contains("approval_wait", Text(write), StringComparison.Ordinal);
+        Assert.DoesNotContain("write ok", Text(write), StringComparison.Ordinal);
 
         var untiered = await client.CallToolAsync("test_untiered", cancellationToken: ct);
-        Assert.True(untiered.IsError);
-        Assert.Contains("Destructive", Text(untiered), StringComparison.Ordinal);
+        Assert.StartsWith("NOT RUN YET: this is a Destructive action", Text(untiered), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -136,7 +137,9 @@ public sealed class PipelineTests : IClassFixture<ServerMcpFactory>
         Assert.Contains("password=***", read.ArgumentsSummary, StringComparison.Ordinal);
         Assert.DoesNotContain("hunter2", read.ArgumentsSummary, StringComparison.Ordinal);
 
-        Assert.Equal(AuditOutcome.Blocked, _factory.Audit.Entries.Last(e => e.Tool == "test_write").Outcome);
+        var held = _factory.Audit.Entries.Last(e => e.Tool == "test_write");
+        Assert.Equal(AuditOutcome.ApprovalRequired, held.Outcome);
+        Assert.NotNull(held.ApprovalId);
 
         Assert.True(thrown.IsError);
         Assert.DoesNotContain("hunter2", Text(thrown), StringComparison.Ordinal);

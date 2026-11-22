@@ -20,6 +20,50 @@ public sealed class ServerMcpOptions
     public StsOptions Sts { get; set; } = new();
 
     public PairingOptions Pairing { get; set; } = new();
+
+    public ApprovalOptions Approvals { get; set; } = new();
+
+    public FilesOptions Files { get; set; } = new();
+}
+
+public sealed class ApprovalOptions
+{
+    /// <summary>How long a request waits for a decision (the target is re-checked when it runs, so a longer wait is safe).</summary>
+    public int PendingMinutes { get; set; } = 30;
+
+    /// <summary>How long an approved request may wait to be run.</summary>
+    public int ApprovedMinutes { get; set; } = 10;
+
+    /// <summary>
+    /// Require the approver's STS sign-in to report 2FA (an <c>amr</c> claim of <c>mfa</c>). A sign-in
+    /// that skipped 2FA, e.g. via "remember this machine", cannot approve. Turn off only if the STS
+    /// never reports <c>amr</c>.
+    /// </summary>
+    public bool RequireMfa { get; set; } = true;
+
+    /// <summary>The approver must have logged in to the STS within this many minutes.</summary>
+    public int FreshSignInMinutes { get; set; } = 5;
+}
+
+public sealed class FilesOptions
+{
+    /// <summary>
+    /// Directories the file tools may touch (and everything under them). Defaults to
+    /// %SystemDrive%\inetpub when empty. The MCP's own install folder and data directory are always denied.
+    /// </summary>
+    public List<string> AllowedRoots { get; set; } = [];
+
+    /// <summary>Also allow every IIS site's physical paths and log directories.</summary>
+    public bool IncludeIisSitePaths { get; set; } = true;
+
+    /// <summary>File name patterns that are never read or written (private keys by default).</summary>
+    public List<string> DeniedPatterns { get; set; } = [];
+
+    /// <summary>Largest file fs_read and the editors will load.</summary>
+    public long MaxReadBytes { get; set; } = 10 * 1024 * 1024;
+
+    /// <summary>Backups older than this are removed when a new one is taken.</summary>
+    public int BackupRetentionDays { get; set; } = 90;
 }
 
 /// <summary>The OpenID Connect provider used for device pairing and admin/approval sign-in.</summary>
