@@ -5,28 +5,42 @@
     Installs or updates Windows Server MCP as an IIS site.
 
 .DESCRIPTION
-    Idempotent: run it again with a newer package to update. It
-      - checks IIS, the ASP.NET Core Module V2 and the ASP.NET Core 10 runtime (Hosting Bundle);
+    Run it on the server, elevated, from the folder you extracted the package zip into. The zip is built
+    on your PC by deploy\Publish-WindowsServerMcp.ps1; this script cannot install without the 'app'
+    folder that comes with it.
+
+    Run it again with a newer package to update. Settings you do not pass again keep their current
+    values: port, host name, certificate, firewall addresses and the desktop agent.
+
+    It checks everything it can before it changes anything:
+      - IIS, the ASP.NET Core Module V2 and the ASP.NET Core 10 runtime (the .NET 10 Hosting Bundle);
+      - the certificate: in Cert:\LocalMachine\My, with its private key, not expired, for server
+        authentication, and valid for -HostName;
+      - that no other program or IIS site already uses the port.
+    Then it
       - creates the local service account (in Administrators) if it does not exist;
       - copies the app, keeping App_Data and appsettings.Production.json, behind app_offline.htm;
       - locks App_Data and appsettings.Production.json down to SYSTEM, Administrators and the service account;
       - creates or updates the app pool (No Managed Code, AlwaysRunning, no idle timeout, user profile loaded);
-      - creates or updates the HTTPS site and its certificate binding;
+      - creates or updates the HTTPS site, binds the certificate in http.sys, and removes certificate
+        bindings an earlier install left behind;
       - registers the 'WindowsServerMcp' Event Log source;
-      - creates or updates an inbound firewall rule limited to -FirewallRemoteAddress;
-      - registers the 'WindowsServerMcp Desktop Agent' scheduled task, which starts the desktop agent
-        (elevated) when a member of Administrators signs in. Needs the .NET 10 Desktop Runtime.
+      - creates or updates an inbound firewall rule;
+      - with -InstallDesktopAgent only, registers the desktop agent's logon task.
+    Last, it runs Test-WindowsServerMcp.ps1, which connects to the site the way a browser would. The
+    install fails if the wrong certificate is served or the app does not answer.
 
 .PARAMETER SourcePath
-    The published app folder. Defaults to the 'app' folder next to this script (the package layout
-    produced by Publish-WindowsServerMcp.ps1).
+    The published app folder. Defaults to the 'app' folder next to this script.
 
 .PARAMETER CertificateThumbprint
-    Thumbprint of a certificate in Cert:\LocalMachine\My for the HTTPS binding. Required on the
-    first install; optional on updates (pass it to rotate the certificate).
+    Thumbprint of a certificate in Cert:\LocalMachine\My for the HTTPS binding. Required on the first
+    install. On updates, leave it out to keep the current certificate, or pass it to change it.
 
 .PARAMETER HostName
-    Optional host name for the binding. When set, the binding uses SNI.
+    The name clients use for this server, for example web01.example.local. When set, the binding only
+    answers for that name (SNI), and the certificate must cover it. Leave it out to answer on any name
+    the certificate covers.
 
 .PARAMETER ServiceAccount
     Local account the app pool runs as. Created if missing and added to the local Administrators group.
@@ -34,13 +48,16 @@
 .PARAMETER ServiceAccountPassword
     Password for the service account. Prompted for when the account or the app pool identity needs it.
 
-.PARAMETER SkipDesktopAgent
-    Do not start the desktop agent at logon (and remove the scheduled task if an earlier install added it).
-    Desktop automation tools then report that no agent is running.
-
 .PARAMETER FirewallRemoteAddress
     Remote addresses allowed through Windows Firewall. Keep this in step with ServerMcp:Network in
     appsettings.Production.json. 'LocalSubnet' matches the app's default (local private subnets).
+
+.PARAMETER InstallDesktopAgent
+    Also start the desktop agent when an administrator signs in, for the desktop automation tools.
+    It needs the .NET 10 Desktop Runtime. Most servers do not need it; everything else works without it.
+
+.PARAMETER RemoveDesktopAgent
+    Remove the desktop agent's logon task that an earlier install added.
 
 .EXAMPLE
     .\Install-WindowsServerMcp.ps1 -CertificateThumbprint 3F2A...C1 -HostName web01.example.local
@@ -60,11 +77,15 @@ param(
     [securestring] $ServiceAccountPassword,
     [string[]] $FirewallRemoteAddress = @('LocalSubnet'),
     [switch] $SkipFirewall,
-    [switch] $SkipDesktopAgent
+    [switch] $InstallDesktopAgent,
+    [switch] $RemoveDesktopAgent
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$iisAppId = '{4dc3e181-e14b-4a21-b022-59fc669b0914}'
+$agentTask = 'WindowsServerMcp Desktop Agent'
 
 function Write-Step([string] $Message) { Write-Host "==> $Message" -ForegroundColor Cyan }
 
@@ -81,7 +102,75 @@ function Get-ServiceAccountPassword {
     return $script:ServiceAccountPassword
 }
 
-# --- 1. Prerequisites -------------------------------------------------------------------------
+function ConvertFrom-Binding($Binding) {
+    $match = [regex]::Match($Binding.BindingInformation, '^(?<address>.*):(?<port>\d+):(?<host>[^:]*)$')
+    if (-not $match.Success) { return $null }
+    $address = $match.Groups['address'].Value
+    $bindingPort = [int]$match.Groups['port'].Value
+    $bindingHost = $match.Groups['host'].Value
+    $sni = $Binding.Protocol -eq 'https' -and ([int]$Binding.SslFlags -band 1) -ne 0
+    $ipPort = if ($address -in '*', '') { "0.0.0.0:$bindingPort" } else { "${address}:$bindingPort" }
+    [pscustomobject]@{
+        Protocol = $Binding.Protocol
+        Port     = $bindingPort
+        Host     = $bindingHost
+        Sni      = $sni
+        Endpoint = if ($sni) { "hostnameport=${bindingHost}:$bindingPort" } else { "ipport=$ipPort" }
+    }
+}
+
+# http.sys certificate bindings, by endpoint: 'ipport=0.0.0.0:8443' or 'hostnameport=name:8443'.
+function Invoke-Netsh([string[]] $Arguments) {
+    $output = & { $ErrorActionPreference = 'Continue'; netsh @Arguments 2>&1 } | Out-String
+    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output.Trim() }
+}
+
+function Get-SslBinding([string] $Endpoint) {
+    $result = Invoke-Netsh @('http', 'show', 'sslcert', $Endpoint)
+    $hash = [regex]::Match($result.Output, '(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])')
+    if (-not $hash.Success) { return $null }
+    $appId = [regex]::Match($result.Output, '\{[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}')
+    [pscustomobject]@{ Thumbprint = $hash.Value.ToUpperInvariant(); AppId = $appId.Value.ToLowerInvariant() }
+}
+
+function Set-SslBinding([string] $Endpoint, [string] $Thumbprint) {
+    $verb = if (Get-SslBinding $Endpoint) { 'update' } else { 'add' }
+    $result = Invoke-Netsh @('http', $verb, 'sslcert', $Endpoint, "certhash=$Thumbprint", "appid=$iisAppId", 'certstorename=MY')
+    if ($result.ExitCode -ne 0) { throw "netsh http $verb sslcert $Endpoint failed: $($result.Output)" }
+    $bound = Get-SslBinding $Endpoint
+    if (-not $bound -or $bound.Thumbprint -ne $Thumbprint) { throw "http.sys did not take certificate $Thumbprint for $Endpoint." }
+}
+
+function Get-CertificateNames($Certificate) {
+    if ($Certificate.PSObject.Properties['DnsNameList']) {
+        $names = @($Certificate.DnsNameList | ForEach-Object { $_.Unicode } | Where-Object { $_ })
+        if ($names.Count -gt 0) { return $names }
+    }
+    return @($Certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::DnsName, $false))
+}
+
+function Test-CertificateName([string[]] $Names, [string] $Name) {
+    foreach ($pattern in $Names) {
+        if ($pattern -eq $Name) { return $true }
+        # *.example.com covers a.example.com, not example.com or a.b.example.com.
+        if ($pattern.StartsWith('*.')) {
+            $dot = $Name.IndexOf('.')
+            if ($dot -gt 0 -and $Name.Substring($dot) -eq $pattern.Substring(1)) { return $true }
+        }
+    }
+    return $false
+}
+
+function Format-CertificateChoices {
+    $now = Get-Date
+    $lines = @(Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.HasPrivateKey -and $_.NotAfter -gt $now } |
+        Sort-Object NotAfter -Descending |
+        ForEach-Object { "    $($_.Thumbprint)  expires $($_.NotAfter.ToString('yyyy-MM-dd'))  $((Get-CertificateNames $_) -join ', ')" })
+    if ($lines.Count -eq 0) { return '    (none: no certificate there has a private key and is still valid)' }
+    return $lines -join "`n"
+}
+
+# --- 1. Prerequisites (nothing is changed until these pass) -----------------------------------
 Write-Step 'Checking prerequisites'
 if (-not (Get-Service -Name W3SVC -ErrorAction SilentlyContinue)) {
     throw 'IIS (W3SVC) is not installed. Install the Web-Server role first: Install-WindowsFeature Web-Server -IncludeManagementTools'
@@ -93,9 +182,103 @@ if (-not (Get-ChildItem "$env:ProgramFiles\dotnet\shared\Microsoft.AspNetCore.Ap
     throw 'The ASP.NET Core 10 runtime is missing. Install the .NET 10 Hosting Bundle.'
 }
 if (-not (Test-Path (Join-Path $SourcePath 'WindowsServerMcp.Host.dll'))) {
-    throw "No published app found at '$SourcePath'. Run deploy\Publish-WindowsServerMcp.ps1 first, or pass -SourcePath."
+    throw ("There is no app at '$SourcePath'. This script installs from the package and cannot run on its own: copy the whole " +
+        "WindowsServerMcp-<version>.zip (built on your PC by deploy\Publish-WindowsServerMcp.ps1) to this server, extract it " +
+        "into an empty folder, and run Install-WindowsServerMcp.ps1 from that folder.")
+}
+if ($InstallDesktopAgent -and $RemoveDesktopAgent) { throw 'Pass -InstallDesktopAgent or -RemoveDesktopAgent, not both.' }
+$desktopRuntime = Get-ChildItem "$env:ProgramFiles\dotnet\shared\Microsoft.WindowsDesktop.App" -Directory -Filter '10.*' -ErrorAction SilentlyContinue
+if ($InstallDesktopAgent -and -not $desktopRuntime) {
+    throw 'The desktop agent needs the .NET 10 Desktop Runtime, which is not installed. Leave out -InstallDesktopAgent: everything else works without it.'
 }
 Import-Module IISAdministration
+$manager = Get-IISServerManager
+$site = $manager.Sites[$SiteName]
+
+# On an update, keep the port and host name the site already has unless new ones are passed.
+$currentBinding = if ($site) { @($site.Bindings | Where-Object { $_.Protocol -eq 'https' }) | Select-Object -First 1 } else { $null }
+$current = if ($currentBinding) { ConvertFrom-Binding $currentBinding } else { $null }
+if ($current) {
+    if (-not $PSBoundParameters.ContainsKey('Port')) { $Port = $current.Port }
+    if (-not $PSBoundParameters.ContainsKey('HostName')) { $HostName = $current.Host }
+}
+$HostName = $HostName.Trim().ToLowerInvariant()
+$parsedAddress = $null
+if ($HostName -and [System.Net.IPAddress]::TryParse($HostName, [ref] $parsedAddress)) {
+    throw "-HostName must be a DNS name, not an address. Leave it out to answer on any name."
+}
+$endpoint = if ($HostName) { "hostnameport=${HostName}:$Port" } else { "ipport=0.0.0.0:$Port" }
+
+# The certificate: the one passed, or on an update the one the site already serves.
+if ($CertificateThumbprint) {
+    # Thumbprints copied from the certificate dialog often carry an invisible character; keep hex only.
+    $thumbprint = ($CertificateThumbprint -replace '[^0-9a-fA-F]', '').ToUpperInvariant()
+}
+else {
+    $thumbprint = $null
+    foreach ($candidate in @($endpoint) + @(if ($current) { $current.Endpoint })) {
+        $bound = Get-SslBinding $candidate
+        if ($bound) { $thumbprint = $bound.Thumbprint; break }
+    }
+    if (-not $thumbprint) {
+        throw "Pass -CertificateThumbprint. These certificates in Cert:\LocalMachine\My have a private key and are still valid:`n$(Format-CertificateChoices)"
+    }
+}
+$certificatePath = "Cert:\LocalMachine\My\$thumbprint"
+if ($thumbprint.Length -ne 40 -or -not (Test-Path $certificatePath)) {
+    $which = if ($CertificateThumbprint) { "Certificate $thumbprint is" } else { "The site's current certificate $thumbprint is no longer" }
+    throw "$which not in Cert:\LocalMachine\My. Pass -CertificateThumbprint with one of these (private key, still valid):`n$(Format-CertificateChoices)"
+}
+$certificate = Get-Item $certificatePath
+$certificateNames = @(Get-CertificateNames $certificate)
+if (-not $certificate.HasPrivateKey) {
+    throw "Certificate $thumbprint has no private key on this server, so IIS cannot use it. Import it with its key (a .pfx file)."
+}
+if ($certificate.NotAfter -lt (Get-Date)) { throw "Certificate $thumbprint expired on $($certificate.NotAfter.ToString('yyyy-MM-dd'))." }
+$usages = @($certificate.Extensions | Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] } |
+    ForEach-Object { $_.EnhancedKeyUsages } | ForEach-Object { $_.Value })
+if ($usages.Count -gt 0 -and $usages -notcontains '1.3.6.1.5.5.7.3.1') {
+    throw "Certificate $thumbprint is not for server authentication, so browsers will refuse it. Pick another:`n$(Format-CertificateChoices)"
+}
+if ($HostName -and -not (Test-CertificateName $certificateNames $HostName)) {
+    throw ("Certificate $thumbprint is not valid for '$HostName'; it covers $($certificateNames -join ', '). " +
+        "Pass a certificate for $HostName, or -HostName with a name this one covers. Certificates here:`n$(Format-CertificateChoices)")
+}
+# The address to give people: the host name, else the first name the certificate covers.
+$exactNames = @($certificateNames | Where-Object { $_ -notlike '`**' })
+$wildcardNames = @($certificateNames | Where-Object { $_ -like '`*.*' })
+$browseHost = if ($HostName) { $HostName }
+    elseif ($exactNames.Count -gt 0) { $exactNames[0].ToLowerInvariant() }
+    elseif ($wildcardNames.Count -gt 0) { $env:COMPUTERNAME.ToLowerInvariant() + $wildcardNames[0].Substring(1).ToLowerInvariant() }
+    else { [System.Net.Dns]::GetHostEntry([string]::Empty).HostName.ToLowerInvariant() }
+
+# The port must be free for IIS: no other program, no clashing binding on another site.
+$holders = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+    Where-Object { $_.OwningProcess -ne 4 } | Select-Object -ExpandProperty OwningProcess -Unique)
+if ($holders.Count -gt 0) {
+    $names = ($holders | ForEach-Object {
+            $process = Get-Process -Id $_ -ErrorAction SilentlyContinue
+            if ($process) { "$($process.ProcessName) (PID $_)" } else { "PID $_" } }) -join ', '
+    throw "Port $Port is already used by $names, not IIS. Stop that program, or pass -Port with a free port."
+}
+$otherEndpoints = @()
+foreach ($other in $manager.Sites) {
+    if ($other.Name -eq $SiteName) { continue }
+    foreach ($otherBinding in $other.Bindings) {
+        $theirs = ConvertFrom-Binding $otherBinding
+        if (-not $theirs -or $theirs.Port -ne $Port) { continue }
+        if ($theirs.Protocol -ne 'https') { throw "Site '$($other.Name)' already uses port $Port for $($theirs.Protocol). Pass -Port with another port." }
+        if ($theirs.Host -eq $HostName) {
+            throw "Site '$($other.Name)' already has the binding https $($otherBinding.BindingInformation). Pass -HostName with a name the certificate covers, or another -Port."
+        }
+        $otherEndpoints += $theirs.Endpoint
+    }
+}
+$existingSsl = Get-SslBinding $endpoint
+if ($existingSsl -and $existingSsl.AppId -and $existingSsl.AppId -ne $iisAppId) {
+    throw "Another program already has a certificate bound to $endpoint (application $($existingSsl.AppId)). Pass -Port with another port, or -HostName."
+}
+Write-Host "    certificate $thumbprint ($($certificate.Subject)) for https://${browseHost}:$Port/"
 
 # --- 2. Service account -----------------------------------------------------------------------
 Write-Step "Service account $ServiceAccount"
@@ -147,10 +330,8 @@ if (Test-Path $productionSettings) {
     if ($LASTEXITCODE -ne 0) { throw "icacls failed on $productionSettings" }
 }
 
-# --- 5. App pool and site ---------------------------------------------------------------------
+# --- 5. App pool, site and certificate --------------------------------------------------------
 Write-Step "IIS app pool and site '$SiteName'"
-$manager = Get-IISServerManager
-
 $pool = $manager.ApplicationPools[$SiteName]
 $poolCreated = $false
 if (-not $pool) {
@@ -171,11 +352,9 @@ if ($poolCreated -or $accountCreated -or $ServiceAccountPassword -or $pool.Proce
 }
 
 $bindingInformation = "*:${Port}:$HostName"
-$site = $manager.Sites[$SiteName]
 if (-not $site) {
-    if (-not $CertificateThumbprint) { throw 'First install needs -CertificateThumbprint (a certificate in Cert:\LocalMachine\My).' }
     $site = $manager.Sites.Add($SiteName, 'https', $bindingInformation, $InstallPath)
-    Write-Host "    created site on https $bindingInformation"
+    Write-Host "    created site '$SiteName'"
 }
 $site.ServerAutoStart = $true
 $rootApp = $site.Applications['/']
@@ -183,20 +362,38 @@ $rootApp.ApplicationPoolName = $SiteName
 $rootApp.VirtualDirectories['/'].PhysicalPath = $InstallPath
 $rootApp.SetAttributeValue('preloadEnabled', $true)
 
-$binding = $site.Bindings | Where-Object { $_.Protocol -eq 'https' } | Select-Object -First 1
-if (-not $binding) {
-    $binding = $site.Bindings.Add($bindingInformation, 'https')
+# IIS config holds the binding; http.sys holds its certificate, which is set (and checked) with netsh below.
+$staleEndpoints = @()
+foreach ($old in @($site.Bindings | Where-Object { $_.Protocol -eq 'https' })) {
+    $oldParsed = ConvertFrom-Binding $old
+    if ($old.BindingInformation -ne $bindingInformation -or -not $oldParsed -or $oldParsed.Sni -ne [bool]$HostName) {
+        if ($oldParsed) { $staleEndpoints += $oldParsed.Endpoint }
+        $site.Bindings.Remove($old)
+    }
 }
-$binding.BindingInformation = $bindingInformation
-if ($CertificateThumbprint) {
-    $cert = Get-Item "Cert:\LocalMachine\My\$($CertificateThumbprint -replace '\s', '')"
-    if ($cert.NotAfter -lt (Get-Date)) { throw "Certificate $($cert.Thumbprint) expired on $($cert.NotAfter)." }
-    $binding.CertificateHash = $cert.GetCertHash()
-    $binding.CertificateStoreName = 'My'
+if (-not @($site.Bindings | Where-Object { $_.Protocol -eq 'https' })) {
+    $newBinding = $site.Bindings.Add($bindingInformation, 'https')
+    $newBinding.SslFlags = if ($HostName) { [Microsoft.Web.Administration.SslFlags]::Sni } else { [Microsoft.Web.Administration.SslFlags]::None }
+    Write-Host "    binding https $bindingInformation$(if ($HostName) { ' (SNI)' })"
 }
-if ($HostName) { $binding.SslFlags = [Microsoft.Web.Administration.SslFlags]::Sni }
-
 $manager.CommitChanges()
+
+Write-Step "Certificate binding $endpoint"
+Set-SslBinding -Endpoint $endpoint -Thumbprint $thumbprint
+Write-Host "    $thumbprint ($($certificate.Subject))"
+# Certificate bindings an earlier install of this site left behind (another host name or port, or the
+# catch-all 0.0.0.0 one when the site now uses SNI) would serve the old certificate. Remove those that
+# no other site uses.
+$leftoverCandidates = @($staleEndpoints) + @(if ($HostName) { "ipport=0.0.0.0:$Port" })
+foreach ($stale in ($leftoverCandidates | Select-Object -Unique)) {
+    if ($stale -eq $endpoint -or $otherEndpoints -contains $stale) { continue }
+    $leftover = Get-SslBinding $stale
+    if ($leftover -and $leftover.AppId -eq $iisAppId) {
+        $result = Invoke-Netsh @('http', 'delete', 'sslcert', $stale)
+        if ($result.ExitCode -ne 0) { throw "Could not remove the old certificate binding $stale : $($result.Output)" }
+        Write-Host "    removed old binding $stale (certificate $($leftover.Thumbprint))"
+    }
+}
 
 # --- 6. Event Log source ----------------------------------------------------------------------
 Write-Step 'Event Log source'
@@ -207,34 +404,27 @@ if (-not [System.Diagnostics.EventLog]::SourceExists('WindowsServerMcp')) {
 
 # --- 7. Firewall ------------------------------------------------------------------------------
 if (-not $SkipFirewall) {
-    Write-Step "Firewall rule (TCP $Port from $($FirewallRemoteAddress -join ', '))"
     $ruleName = 'WindowsServerMcp-HTTPS'
     if (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue) {
-        Set-NetFirewallRule -Name $ruleName -LocalPort $Port -Protocol TCP -RemoteAddress $FirewallRemoteAddress
+        $update = @{ Name = $ruleName; LocalPort = $Port; Protocol = 'TCP' }
+        if ($PSBoundParameters.ContainsKey('FirewallRemoteAddress')) { $update.RemoteAddress = $FirewallRemoteAddress }
+        Set-NetFirewallRule @update
     }
     else {
         New-NetFirewallRule -Name $ruleName -DisplayName "Windows Server MCP (HTTPS $Port)" -Direction Inbound -Protocol TCP `
             -LocalPort $Port -RemoteAddress $FirewallRemoteAddress -Action Allow -Profile Any | Out-Null
     }
+    $allowedFrom = (@(Get-NetFirewallRule -Name $ruleName | Get-NetFirewallAddressFilter)[0].RemoteAddress) -join ', '
+    Write-Step "Firewall rule: TCP $Port open to $allowedFrom"
 }
 
-# --- 8. Desktop agent -------------------------------------------------------------------------
-$agentTask = 'WindowsServerMcp Desktop Agent'
+# --- 8. Desktop agent (only when asked for) ---------------------------------------------------
 $agentExe = Join-Path $InstallPath 'DesktopAgent\WindowsServerMcp.DesktopAgent.exe'
-$desktopRuntime = Get-ChildItem "$env:ProgramFiles\dotnet\shared\Microsoft.WindowsDesktop.App" -Directory -Filter '10.*' -ErrorAction SilentlyContinue
+$agentTaskExists = [bool](Get-ScheduledTask -TaskName $agentTask -ErrorAction SilentlyContinue)
 $agentNote = $null
-if ($SkipDesktopAgent -or -not (Test-Path $agentExe) -or -not $desktopRuntime) {
-    if (Get-ScheduledTask -TaskName $agentTask -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName $agentTask -Confirm:$false
-        Write-Host "    removed scheduled task '$agentTask'"
-    }
-    $agentNote = if ($SkipDesktopAgent) { 'Desktop agent not registered (-SkipDesktopAgent).' }
-        elseif (-not (Test-Path $agentExe)) { "Desktop agent not registered: $agentExe is missing from the package." }
-        else { 'Desktop agent not registered: install the .NET 10 Desktop Runtime (https://dotnet.microsoft.com/download/dotnet/10.0), then re-run this script.' }
-    Write-Warning $agentNote
-}
-else {
-    Write-Step "Scheduled task '$agentTask' (starts the desktop agent when an administrator signs in)"
+if ($InstallDesktopAgent -or ($agentTaskExists -and -not $RemoveDesktopAgent)) {
+    Write-Step "Desktop agent logon task '$agentTask'"
+    if (-not (Test-Path $agentExe)) { throw "$agentExe is missing from the package. Rebuild it with deploy\Publish-WindowsServerMcp.ps1." }
     $administratorsName = ([Security.Principal.SecurityIdentifier]'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value
     $taskAction = New-ScheduledTaskAction -Execute $agentExe
     $taskTrigger = New-ScheduledTaskTrigger -AtLogOn
@@ -244,30 +434,52 @@ else {
     Register-ScheduledTask -TaskName $agentTask -Action $taskAction -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings `
         -Description 'Lets Windows Server MCP see and drive this administrator''s desktop when an approved desktop session is active. Pause it from the shield icon in the tray.' `
         -Force | Out-Null
-    $agentNote = "Desktop agent: starts at the next administrator sign-in (or run the '$agentTask' task now)."
+    if ($desktopRuntime) { $agentNote = "Desktop agent: starts when an administrator signs in (or run the '$agentTask' task now)." }
+    else {
+        Write-Warning "The '$agentTask' task is registered, but the .NET 10 Desktop Runtime is not installed, so the agent cannot start. Remove the task with -RemoveDesktopAgent."
+    }
+}
+elseif ($agentTaskExists) {
+    Unregister-ScheduledTask -TaskName $agentTask -Confirm:$false
+    Write-Step "Removed the desktop agent logon task '$agentTask'"
 }
 
-# --- 9. Bring online --------------------------------------------------------------------------
+# --- 9. Bring online and check ----------------------------------------------------------------
 Write-Step 'Starting'
 Remove-Item $offline -ErrorAction SilentlyContinue
 $manager = Get-IISServerManager
-if ($manager.ApplicationPools[$SiteName].State -ne 'Started') { $manager.ApplicationPools[$SiteName].Start() | Out-Null }
-if ($manager.Sites[$SiteName].State -ne 'Started') { $manager.Sites[$SiteName].Start() | Out-Null }
-
-$probeHost = if ($HostName) { $HostName } else { 'localhost' }
 try {
-    $response = Invoke-WebRequest -Uri "https://${probeHost}:$Port/healthz" -UseBasicParsing -TimeoutSec 30
-    Write-Host "    /healthz answered $($response.StatusCode) $($response.Content)" -ForegroundColor Green
+    if ($manager.ApplicationPools[$SiteName].State -ne 'Started') { $manager.ApplicationPools[$SiteName].Start() | Out-Null }
+    if ($manager.Sites[$SiteName].State -ne 'Started') { $manager.Sites[$SiteName].Start() | Out-Null }
 }
 catch {
-    Write-Warning "Health probe failed: $($_.Exception.Message). If the certificate does not match '$probeHost', that is expected; check App_Data\logs instead."
+    # The check below says why in plainer terms.
+    Write-Warning "IIS could not start '$SiteName': $($_.Exception.GetBaseException().Message)"
 }
 
+Write-Step 'Checking the site the way a browser would'
+$test = Join-Path $PSScriptRoot 'Test-WindowsServerMcp.ps1'
+if (-not (Test-Path $test)) { throw "$test is missing; it comes in the package zip next to this script." }
+& $test -SiteName $SiteName -ExpectedThumbprint $thumbprint -TimeoutSeconds 60
+if ($LASTEXITCODE -ne 0) {
+    throw 'The site is installed, but the check failed: see the FAIL lines above. After fixing them, run .\Test-WindowsServerMcp.ps1 to check again.'
+}
+
+$exe = Join-Path $InstallPath 'WindowsServerMcp.Host.exe'
+$secretNames = & { $ErrorActionPreference = 'Continue'; & $exe secrets list 2>&1 } | ForEach-Object { "$_".Trim() }
+$hasStsSecret = @($secretNames) -contains 'sts-client-secret'
+
 Write-Host ''
-Write-Host 'Installed. Next steps:' -ForegroundColor Green
-Write-Host "  1. Review $productionSettings (allowed client ranges, policy)."
-Write-Host "  2. For a local test, create a loopback-only development key:"
-Write-Host "       & '$InstallPath\WindowsServerMcp.Host.exe' devkey new"
-Write-Host "     add its hash to ServerMcp:Auth:DevKeyHashes, then recycle the '$SiteName' app pool."
-Write-Host "  3. MCP endpoint: https://${probeHost}:$Port/mcp"
-Write-Host "  4. $agentNote"
+Write-Host 'Next steps:' -ForegroundColor Green
+$step = 0
+if (-not $hasStsSecret) {
+    Write-Host "  $((++$step)). Store the STS client secret. This prompts for it, so it never goes on a command line:"
+    Write-Host "       & '$exe' secrets set sts-client-secret"
+    Write-Host "     Then recycle the app pool: (Get-IISAppPool '$SiteName').Recycle()"
+}
+Write-Host "  $((++$step)). In the STS admin, make sure the windows-server-mcp client has this redirect URI:"
+Write-Host "       https://${browseHost}:$Port/signin-oidc"
+Write-Host "  $((++$step)). Check which client networks may connect: ServerMcp:Network in $productionSettings"
+Write-Host "     (by default this server's own private subnets)."
+Write-Host "  $((++$step)). From your PC, open https://${browseHost}:$Port/pair to pair it."
+if ($agentNote) { Write-Host "  $agentNote" }
