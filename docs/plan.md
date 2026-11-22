@@ -169,9 +169,27 @@ deploy/Install-WindowsServerMcp.ps1, Update-WindowsServerMcp.ps1, appsettings.Pr
 - **Untrusted content:** page content is marked untrusted in tool descriptions and in every result.
 
 **Phase 7 — Toward WindowsMCP parity**
-- **PowerShell:** `powershell_run_readonly` parses the script AST and allows only `Get-*`/`Test-*` and pipeline cmdlets (Read tier). `powershell_run` is Destructive and approval-gated.
-- **Other tools:** scheduled tasks, firewall rules, Windows Update status, installed software, network connections, and ping / port test.
-- **Desktop UI automation:** IIS runs in session 0 and cannot see desktops. This needs a per-user desktop agent started at logon (FlaUI / UI Automation, screenshots, window control) that talks to the MCP over an ACL'd named pipe. It is the natural point to introduce the broker split.
+- **PowerShell:** each script runs in its own `powershell.exe` (5.1) process, never in the server. The script arrives on stdin, all output streams come back as text, the process tree is killed at the timeout, secret-holding environment variables are removed, and known secret values are masked in the output.
+  - `powershell_run_readonly` (Read) checks the script with PowerShell's parser (the `System.Management.Automation` 7.6 package). The check is an allow list:
+    - curated read-only cmdlets and pipeline helpers, plus a few read-only programs;
+    - no file or registry reads, `-ComputerName`, provider variables (apart from a few `$env:` names), .NET calls except pure string, date and maths helpers, functions, splatting or file redirection;
+    - unknown syntax is refused.
+
+    The script then runs in ConstrainedLanguage mode, after the modules it uses are loaded (CDXML modules cannot load once the session is constrained). `ServerMcp:PowerShell:ExtraReadOnlyCommands` extends the list.
+  - `powershell_run` (Destructive) runs any script after approval. The approver sees the exact script and the commands it calls.
+- **Other tools** (done):
+  - scheduled tasks via the Task Scheduler COM API: list, details, run, stop, enable or disable (Write);
+  - firewall via `HNetCfg.FwPolicy2`: status, rules, enable or disable (Write), add (Write; inbound allow rules must name ports or a program), remove (Destructive);
+  - Windows Update via the WUA COM API: history, last search and install, reboot, and an optional search for pending updates;
+  - installed software from the Uninstall keys;
+  - network: connections with owning process and services, adapters, ping, TCP port test with optional TLS certificate, DNS, and an HTTP check that refuses link-local (cloud metadata) addresses.
+
+  `server_health` gains failed scheduled tasks and Windows Update staleness.
+- **Desktop UI automation** (done): IIS runs in session 0 and cannot see desktops, so each administrator's session gets its own agent. It is a WinForms tray app using FlaUI (UI Automation), started elevated at logon by a scheduled task for the Administrators group.
+  - **Protocol:** newline-delimited JSON over a pipe whose access list allows only SYSTEM and Administrators and denies network logons. Before sending anything, the server checks that the pipe's serving process is in that session and is the installed agent executable.
+  - **Tools:** 15 `desktop_*` tools: screenshots with coordinate scaling, windows, the UI Automation tree with refs, pattern-based clicks and value setting, mouse, keys, scrolling, launching programs. Every tool except `desktop_sessions` needs an approved `desktop_session_start`, which is bound to the session's signed-in user; control ends if someone else takes over that session ID.
+  - **The person at the desktop** sees a notice and can pause control from the tray.
+  - **Known limits:** the agent needs the .NET 10 Desktop Runtime. Locked or disconnected sessions, UAC prompts and the lock screen are out of reach. There is no desktop counterpart to `browser_fill_secret` yet.
 
 ## Your setup outside the repo (STS admin)
 

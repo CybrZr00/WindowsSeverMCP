@@ -43,6 +43,7 @@ public static class ServiceCollectionExtensions
 
         // Secrets, data protection (pairing state and refresh tokens) and storage
         services.TryAddSingleton<ISecretStore, SecretStore>();
+        services.TryAddSingleton<KnownSecretScrubber>();
         services.AddDataProtection()
             .SetApplicationName("WindowsServerMcp")
             .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(host.DataDirectory, "keys")))

@@ -20,10 +20,18 @@ public static class WindowsToolsRegistration
         services.AddSingleton<Files.FileAccessPolicy>();
         services.AddSingleton<Files.BackupStore>();
         services.AddScoped<Files.FileTools>(); // also used by ConfigTools for the shared write path
+        services.AddSingleton<PowerShell.PowerShellRunner>();
+        services.AddSingleton<ScheduledTasks.ScheduledTaskService>();
+        services.AddSingleton<Firewall.FirewallService>();
+        services.AddSingleton<Updates.WindowsUpdateService>();
+        services.AddSingleton<Software.InstalledSoftware>();
+        services.AddSingleton<Network.NetworkDiagnostics>();
 
         services.AddSingleton<IHealthContributor, SystemHealthContributor>();
         services.AddSingleton<IHealthContributor, ServicesHealthContributor>();
         services.AddSingleton<IHealthContributor, EventLogHealthContributor>();
+        services.AddSingleton<IHealthContributor, ScheduledTaskHealthContributor>();
+        services.AddSingleton<IHealthContributor, WindowsUpdateHealthContributor>();
         return services;
     }
 }

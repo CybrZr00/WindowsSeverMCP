@@ -13,6 +13,7 @@ using WindowsServerMcp.Core.Pairing;
 using WindowsServerMcp.Core.Policy;
 using WindowsServerMcp.Host;
 using WindowsServerMcp.Tools.Browser;
+using WindowsServerMcp.Tools.Desktop;
 using WindowsServerMcp.Tools.Iis;
 using WindowsServerMcp.Tools.Sql;
 using WindowsServerMcp.Tools.Windows;
@@ -46,6 +47,7 @@ builder.Services.AddWindowsTools();
 builder.Services.AddIisTools();
 builder.Services.AddSqlTools();
 builder.Services.AddBrowserTools();
+builder.Services.AddDesktopTools();
 
 builder.Services
     .AddMcpServer(options =>
@@ -66,7 +68,8 @@ builder.Services
     .WithToolsFromAssembly(typeof(WindowsToolsRegistration).Assembly, ToolJson.Options)
     .WithToolsFromAssembly(typeof(IisToolsRegistration).Assembly, ToolJson.Options)
     .WithToolsFromAssembly(typeof(SqlToolsRegistration).Assembly, ToolJson.Options)
-    .WithToolsFromAssembly(typeof(BrowserToolsRegistration).Assembly, ToolJson.Options);
+    .WithToolsFromAssembly(typeof(BrowserToolsRegistration).Assembly, ToolJson.Options)
+    .WithToolsFromAssembly(typeof(DesktopToolsRegistration).Assembly, ToolJson.Options);
 
 var app = builder.Build();
 

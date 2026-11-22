@@ -18,7 +18,7 @@ The full design and phase plan is in [docs/plan.md](docs/plan.md).
 | 4 | Approvals (fresh STS login with 2FA), file and config read/edit with diffs and backups | **done** |
 | 5 | SQL Server: catalog, read-only queries, approval-gated writes (ScriptDom-classified, dry run with row counts), health | **done** |
 | 6 | Server-side browser (Playwright + Edge): allow-listed hosts, approved sessions for clicking and typing, secrets typed by name | **done** |
-| 7 | PowerShell, scheduled tasks, desktop automation (WindowsMCP parity) | planned |
+| 7 | PowerShell (checked read-only, or approved), scheduled tasks, firewall, Windows Update, software, network diagnostics, desktop automation through a per-session agent | **done** |
 
 ## Security model
 
@@ -53,9 +53,9 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   | Tier | Examples | Default policy |
   |---|---|---|
   | Read | `server_health`, `services_list`, `iis_logs_summary` | runs |
-  | Operate | `service_restart`, `iis_app_pool_recycle`, `browser_click` (within an approved browser session) | runs, audited |
-  | Write | `config_set_json_value`, `fs_write`, `service_set_start_type`, `sql_execute` with INSERT/UPDATE…WHERE, `fs_read` with `revealSecrets`, `browser_session_start` | needs approval |
-  | Destructive | `fs_delete`, `sql_execute` with DELETE/DROP/TRUNCATE/ALTER/dynamic SQL, and later arbitrary PowerShell | needs approval |
+  | Operate | `service_restart`, `iis_app_pool_recycle`, `scheduled_task_run`, `browser_click` (within an approved browser session) | runs, audited |
+  | Write | `config_set_json_value`, `fs_write`, `service_set_start_type`, `sql_execute` with INSERT/UPDATE…WHERE, `fs_read` with `revealSecrets`, `scheduled_task_set_enabled`, `firewall_rule_add`, `browser_session_start` | needs approval |
+  | Destructive | `fs_delete`, `sql_execute` with DELETE/DROP/TRUNCATE/ALTER/dynamic SQL, `powershell_run`, `firewall_rule_remove` | needs approval |
 
   A tool without a tier is treated as Destructive. `ServerMcp:Policy` adds a read-only kill switch,
   per-tool overrides and a disabled-tools list.
@@ -98,6 +98,29 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
 
   BEGIN/COMMIT/ROLLBACK inside the batch are refused. Columns with secret-looking names are masked in
   results.
+- **PowerShell.** Scripts never run inside the server: each one gets a fresh Windows PowerShell 5.1 process,
+  killed at its timeout. Variables named in `SecretsFromEnvironment` are removed from its environment, and the
+  values of every known secret are masked in its output.
+  - **`powershell_run_readonly`** needs no approval. PowerShell's own parser checks the script against an allow
+    list. Commands must be read-only cmdlets (`Get-Service`, `Get-WinEvent`, `Get-CimInstance`,
+    `Get-NetTCPConnection`, `Get-ScheduledTask`, …) or pipeline helpers, or a few read-only programs (`netstat`,
+    `whoami`, `ipconfig /all`). Refused: `Get-Content` and other file or registry reads, `-ComputerName`, most
+    `$env:` variables, .NET method calls except string, date and maths helpers, functions, splatting and
+    redirection to files. Anything the checker does not recognise is refused. The script then runs in
+    ConstrainedLanguage mode as a second barrier.
+  - **`powershell_run`** runs any script, but always needs approval. The approver sees the exact script and the
+    commands it uses.
+- **Desktop.** A small agent starts, elevated, when a member of Administrators signs in. It listens on
+  `\\.\pipe\WindowsServerMcp.Desktop.<session>`.
+  - **Who can connect:** the pipe lets in only SYSTEM and Administrators, and denies network logons.
+  - **Who the server trusts:** it only talks to the pipe if the process serving it is the installed agent
+    executable running in that session. A program that grabbed the name first never receives a command or a
+    keystroke.
+  - **Control:** listing sessions needs nothing. Everything else needs an approved `desktop_session_start`
+    for that session (fresh 2FA sign-in, at most `Desktop:MaxSessionMinutes`). Control ends early if another
+    person takes over that session ID.
+  - **The person at the desktop** sees a shield icon and a notice when control starts, and can pause or exit
+    from the tray.
 - **Browser.** A headless Edge runs on the server for admin UIs that only answer there, such as the STS admin.
   - **Where it can go:** pages on loopback or `Browser:AllowedHosts`, over http(s) only.
   - **This server's own pages:** `/approve`, `/pair`, `/devices` and `/mcp` are refused under any name for this
@@ -116,8 +139,13 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   records the device, the user, the client IP, the tier, the outcome, the duration and a hash of the
   arguments. Secret-looking argument values are masked.
 
-## Tools (64)
+## Tools (99)
 
+- **Desktop (agent in an administrator's session):**
+  - `desktop_sessions` (no approval)
+  - Control (approved per session): `desktop_session_start`, `desktop_session_end`
+  - See: `desktop_screenshot`, `desktop_windows`, `desktop_ui_tree`
+  - Act: `desktop_ui_click`, `desktop_ui_set_value`, `desktop_click`, `desktop_type`, `desktop_key`, `desktop_scroll`, `desktop_window_focus`, `desktop_window_state`, `desktop_launch`
 - **Server browser:**
   - Read: `browser_navigate`, `browser_snapshot`, `browser_get_text`, `browser_screenshot`, `browser_back`, `browser_wait_for`, `browser_status`, `browser_close`
   - Interact (approved session): `browser_session_start`, `browser_click`, `browser_type`, `browser_select`, `browser_press_key`, `browser_fill_secret`
@@ -127,7 +155,12 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   - Query and change: `sql_query`, `sql_execute`
   - Health: `sql_health`
 
-- **Health:** `server_health` (start here)
+- **PowerShell:** `powershell_run_readonly` (checked, no approval), `powershell_run` (approval)
+- **Scheduled tasks:** `scheduled_tasks_list`, `scheduled_task_get`, `scheduled_task_run`, `scheduled_task_stop`, `scheduled_task_set_enabled`
+- **Firewall:** `firewall_status`, `firewall_rules_list`, `firewall_rule_set_enabled`, `firewall_rule_add`, `firewall_rule_remove`
+- **Network:** `network_connections`, `network_config`, `net_ping`, `net_port_test`, `net_dns_resolve`, `net_http_check`
+- **Inventory:** `software_list`, `windows_updates`
+- **Health:** `server_health` (start here; includes failed scheduled tasks and Windows Update)
 - **Devices and approvals:** `devices_list`, `approval_wait`
 - **Files:**
   - Read: `fs_list`, `fs_read`, `fs_tail`, `fs_search`
@@ -245,6 +278,15 @@ Connection strings with passwords are refused in config. Store them as a secret 
 ```powershell
 .\WindowsServerMcp.Host.exe secrets set sql-crm
 ```
+
+### Desktop agent
+
+The installer registers the scheduled task "WindowsServerMcp Desktop Agent", which starts
+`DesktopAgent\WindowsServerMcp.DesktopAgent.exe` for each administrator who signs in. The agent needs the
+[.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0), which the Hosting Bundle does
+not include; without it the installer skips the task and says so. `-SkipDesktopAgent` leaves it out.
+Administrators already signed in get an agent at their next sign-in. Locked or disconnected sessions cannot
+be captured or driven, and UAC prompts and the lock screen are out of reach.
 
 ### Server browser
 

@@ -15,6 +15,8 @@
     <PackageVersion Include="System.Management" Version="10.0.15" />
     <PackageVersion Include="System.Diagnostics.EventLog" Version="10.0.15" />
     <PackageVersion Include="Microsoft.Web.Administration" Version="11.1.0" />
+    <!-- PowerShell parser (AST validation of read-only scripts; scripts run in powershell.exe) -->
+    <PackageVersion Include="System.Management.Automation" Version="7.6.10" />
     <!-- Pairing, admin login and storage -->
     <PackageVersion Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.15" />
     <PackageVersion Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.23.0" />
@@ -25,6 +27,9 @@
     <PackageVersion Include="Microsoft.SqlServer.TransactSql.ScriptDom" Version="180.154.0" />
     <!-- Server-side browser -->
     <PackageVersion Include="Microsoft.Playwright" Version="1.65.1" />
+    <!-- Desktop agent (UI Automation) -->
+    <PackageVersion Include="FlaUI.Core" Version="5.0.0" />
+    <PackageVersion Include="FlaUI.UIA3" Version="5.0.0" />
     <!-- Tests -->
     <PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.15" />
     <PackageVersion Include="xunit.v3" Version="4.0.3" />

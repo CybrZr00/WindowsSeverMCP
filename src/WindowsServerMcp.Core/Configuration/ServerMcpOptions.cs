@@ -25,9 +25,13 @@ public sealed class ServerMcpOptions
 
     public FilesOptions Files { get; set; } = new();
 
+    public PowerShellOptions PowerShell { get; set; } = new();
+
     public SqlOptions Sql { get; set; } = new();
 
     public BrowserOptions Browser { get; set; } = new();
+
+    public DesktopOptions Desktop { get; set; } = new();
 
     /// <summary>
     /// Environment variables that may be used as named secrets (e.g. STS_USER, STS_PASSWORD), so a
@@ -72,6 +76,26 @@ public sealed class BrowserOptions
     /// *.example.com; an empty list means any allowed host). A secret not listed here is never typed.
     /// </summary>
     public Dictionary<string, List<string>> FillableSecrets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>Desktop automation through the per-session desktop agent (started at logon for administrators).</summary>
+public sealed class DesktopOptions
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// The agent executable. The server only talks to a pipe whose server process is this file, in the
+    /// session it claims to be. Default: &lt;install folder&gt;\DesktopAgent\WindowsServerMcp.DesktopAgent.exe.
+    /// </summary>
+    public string? AgentPath { get; set; }
+
+    /// <summary>Longest desktop session that can be approved.</summary>
+    public int MaxSessionMinutes { get; set; } = 60;
+
+    /// <summary>Screenshots are scaled down to at most this width.</summary>
+    public int ScreenshotMaxWidth { get; set; } = 1600;
+
+    public int RequestTimeoutSeconds { get; set; } = 30;
 }
 
 public sealed class SqlOptions
@@ -260,4 +284,31 @@ public sealed class HealthOptions
 
     /// <summary>Certificates expiring within this many days are reported.</summary>
     public int CertificateExpiryWarningDays { get; set; } = 30;
+
+    /// <summary>Scheduled tasks whose last run failed are reported when that run was within this many days.</summary>
+    public int ScheduledTaskLookbackDays { get; set; } = 7;
+
+    /// <summary>A warning when no update has installed successfully for this many days.</summary>
+    public int UpdateWarningDays { get; set; } = 45;
+}
+
+public sealed class PowerShellOptions
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>"powershell.exe" (Windows PowerShell 5.1, has every Windows Server module) or a path to pwsh.exe.</summary>
+    public string Executable { get; set; } = "powershell.exe";
+
+    public int DefaultTimeoutSeconds { get; set; } = 60;
+
+    public int MaxTimeoutSeconds { get; set; } = 600;
+
+    /// <summary>Output beyond this many characters is cut off.</summary>
+    public int MaxOutputChars { get; set; } = 100_000;
+
+    /// <summary>Extra commands powershell_run_readonly accepts, on top of the built-in read-only list. Only add commands that cannot change anything.</summary>
+    public List<string> ExtraReadOnlyCommands { get; set; } = [];
+
+    /// <summary>Scripts that may run at once.</summary>
+    public int MaxConcurrent { get; set; } = 4;
 }

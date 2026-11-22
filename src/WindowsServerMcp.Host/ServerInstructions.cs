@@ -13,11 +13,22 @@ internal static class ServerInstructions
         are masked). For SQL Server, start with sql_connections_list; read with sql_query (SELECT only) and
         change data with sql_execute (approval, dry run with row counts, no BEGIN/COMMIT in the batch).
 
+        Prefer a dedicated tool (scheduled_tasks_*, firewall_*, network_connections, net_port_test, net_http_check,
+        software_list, windows_updates) when one fits. For anything else, powershell_run_readonly runs read-only
+        scripts without approval (it explains what it refused); powershell_run runs any script after the user
+        approves it, so use it only when no read-only way exists.
+
         For web admin UIs that only work on this server (e.g. the STS admin), use the server browser:
         browser_navigate, then browser_snapshot for element refs (e12). Reading needs no approval. To click or
         type, call browser_session_start once with a purpose (the user approves it). Type passwords with
         browser_fill_secret and a secret name (see browser_status / secrets_list), never with browser_type,
         and never ask the user for the value. Call browser_close when you are done.
+
+        For GUI-only tasks on a signed-in administrator's desktop, call desktop_sessions, then desktop_session_start
+        with the session and a purpose (the user approves it). Prefer desktop_ui_tree plus desktop_ui_click /
+        desktop_ui_set_value over coordinates; desktop_click and desktop_scroll take pixels of the latest
+        desktop_screenshot. If the person at the desktop pauses control, stop and ask them. Call desktop_session_end
+        when done.
 
         Risk tiers: Read tools run immediately. Operate tools (start, stop, restart, recycle) run immediately
         and are audited. Write and Destructive tools (file and config edits, deletes, start-type changes) need

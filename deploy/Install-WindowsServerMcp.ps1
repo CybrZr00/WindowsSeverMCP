@@ -13,7 +13,9 @@
       - creates or updates the app pool (No Managed Code, AlwaysRunning, no idle timeout, user profile loaded);
       - creates or updates the HTTPS site and its certificate binding;
       - registers the 'WindowsServerMcp' Event Log source;
-      - creates or updates an inbound firewall rule limited to -FirewallRemoteAddress.
+      - creates or updates an inbound firewall rule limited to -FirewallRemoteAddress;
+      - registers the 'WindowsServerMcp Desktop Agent' scheduled task, which starts the desktop agent
+        (elevated) when a member of Administrators signs in. Needs the .NET 10 Desktop Runtime.
 
 .PARAMETER SourcePath
     The published app folder. Defaults to the 'app' folder next to this script (the package layout
@@ -31,6 +33,10 @@
 
 .PARAMETER ServiceAccountPassword
     Password for the service account. Prompted for when the account or the app pool identity needs it.
+
+.PARAMETER SkipDesktopAgent
+    Do not start the desktop agent at logon (and remove the scheduled task if an earlier install added it).
+    Desktop automation tools then report that no agent is running.
 
 .PARAMETER FirewallRemoteAddress
     Remote addresses allowed through Windows Firewall. Keep this in step with ServerMcp:Network in
@@ -53,7 +59,8 @@ param(
     [string] $ServiceAccount = 'svc-servermcp',
     [securestring] $ServiceAccountPassword,
     [string[]] $FirewallRemoteAddress = @('LocalSubnet'),
-    [switch] $SkipFirewall
+    [switch] $SkipFirewall,
+    [switch] $SkipDesktopAgent
 )
 
 $ErrorActionPreference = 'Stop'
@@ -115,6 +122,8 @@ if (Test-Path $InstallPath) {
     Start-Sleep -Seconds 3 # let ANCM shut the app down and release file locks
 }
 New-Item -ItemType Directory -Force -Path $InstallPath | Out-Null
+# Running desktop agents (one per signed-in administrator) lock their files; stop them for the copy.
+Get-Process -Name 'WindowsServerMcp.DesktopAgent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 robocopy $SourcePath $InstallPath /MIR /XD App_Data /XF appsettings.Production.json app_offline.htm /R:3 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
 
@@ -209,7 +218,36 @@ if (-not $SkipFirewall) {
     }
 }
 
-# --- 8. Bring online --------------------------------------------------------------------------
+# --- 8. Desktop agent -------------------------------------------------------------------------
+$agentTask = 'WindowsServerMcp Desktop Agent'
+$agentExe = Join-Path $InstallPath 'DesktopAgent\WindowsServerMcp.DesktopAgent.exe'
+$desktopRuntime = Get-ChildItem "$env:ProgramFiles\dotnet\shared\Microsoft.WindowsDesktop.App" -Directory -Filter '10.*' -ErrorAction SilentlyContinue
+$agentNote = $null
+if ($SkipDesktopAgent -or -not (Test-Path $agentExe) -or -not $desktopRuntime) {
+    if (Get-ScheduledTask -TaskName $agentTask -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $agentTask -Confirm:$false
+        Write-Host "    removed scheduled task '$agentTask'"
+    }
+    $agentNote = if ($SkipDesktopAgent) { 'Desktop agent not registered (-SkipDesktopAgent).' }
+        elseif (-not (Test-Path $agentExe)) { "Desktop agent not registered: $agentExe is missing from the package." }
+        else { 'Desktop agent not registered: install the .NET 10 Desktop Runtime (https://dotnet.microsoft.com/download/dotnet/10.0), then re-run this script.' }
+    Write-Warning $agentNote
+}
+else {
+    Write-Step "Scheduled task '$agentTask' (starts the desktop agent when an administrator signs in)"
+    $administratorsName = ([Security.Principal.SecurityIdentifier]'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value
+    $taskAction = New-ScheduledTaskAction -Execute $agentExe
+    $taskTrigger = New-ScheduledTaskTrigger -AtLogOn
+    $taskPrincipal = New-ScheduledTaskPrincipal -GroupId $administratorsName -RunLevel Highest
+    $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -MultipleInstances Parallel -StartWhenAvailable
+    Register-ScheduledTask -TaskName $agentTask -Action $taskAction -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings `
+        -Description 'Lets Windows Server MCP see and drive this administrator''s desktop when an approved desktop session is active. Pause it from the shield icon in the tray.' `
+        -Force | Out-Null
+    $agentNote = "Desktop agent: starts at the next administrator sign-in (or run the '$agentTask' task now)."
+}
+
+# --- 9. Bring online --------------------------------------------------------------------------
 Write-Step 'Starting'
 Remove-Item $offline -ErrorAction SilentlyContinue
 $manager = Get-IISServerManager
@@ -232,3 +270,4 @@ Write-Host "  2. For a local test, create a loopback-only development key:"
 Write-Host "       & '$InstallPath\WindowsServerMcp.Host.exe' devkey new"
 Write-Host "     add its hash to ServerMcp:Auth:DevKeyHashes, then recycle the '$SiteName' app pool."
 Write-Host "  3. MCP endpoint: https://${probeHost}:$Port/mcp"
+Write-Host "  4. $agentNote"

@@ -16,6 +16,7 @@
     <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Iis\WindowsServerMcp.Tools.Iis.csproj" />
     <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Sql\WindowsServerMcp.Tools.Sql.csproj" />
     <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Browser\WindowsServerMcp.Tools.Browser.csproj" />
+    <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Desktop\WindowsServerMcp.Tools.Desktop.csproj" />
   </ItemGroup>
 
   <ItemGroup>

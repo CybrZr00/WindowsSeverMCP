@@ -20,6 +20,11 @@ New-Item -ItemType Directory -Force -Path $package | Out-Null
 dotnet publish $project -c $Configuration -o (Join-Path $package 'app') --nologo
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
 
+# The desktop agent (runs in administrators' sessions; needs the .NET 10 Desktop Runtime on the server).
+$agentProject = Join-Path $PSScriptRoot '..\src\WindowsServerMcp.DesktopAgent\WindowsServerMcp.DesktopAgent.csproj'
+dotnet publish $agentProject -c $Configuration -o (Join-Path $package 'app\DesktopAgent') --nologo
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish of the desktop agent failed ($LASTEXITCODE)" }
+
 Copy-Item (Join-Path $PSScriptRoot 'Install-WindowsServerMcp.ps1'), (Join-Path $PSScriptRoot 'appsettings.Production.sample.json') $package
 
 $version = (Get-Item (Join-Path $package 'app\WindowsServerMcp.Host.dll')).VersionInfo.ProductVersion -replace '\+.*$', ''

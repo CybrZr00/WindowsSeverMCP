@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>WindowsServerMcp.Tools.Desktop</RootNamespace>
+    <!-- LibraryImport (WTS session enumeration, pipe server process checks). -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\WindowsServerMcp.Core\WindowsServerMcp.Core.csproj" />
+    <ProjectReference Include="..\WindowsServerMcp.Desktop.Protocol\WindowsServerMcp.Desktop.Protocol.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="WindowsServerMcp.Tests" />
+    <InternalsVisibleTo Include="WindowsServerMcp.IntegrationTests" />
+  </ItemGroup>
+
+</Project>
