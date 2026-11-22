@@ -224,21 +224,32 @@ Run the console host from an elevated terminal to try those tools.
    ```
 
    This produces `artifacts\WindowsServerMcp-<version>.zip`.
-3. Copy the zip to the server and extract it. Then, from an elevated PowerShell:
+3. Copy the whole zip to the server and extract it into an empty folder. The installer cannot run on its own: it
+   installs the `app` folder next to it. From an elevated PowerShell in that folder:
 
    ```powershell
    .\Install-WindowsServerMcp.ps1 -CertificateThumbprint <thumbprint> -HostName web01.example.local
    ```
 
-   The script:
+   Leave out `-CertificateThumbprint` to get a list of the usable certificates on the server. `-HostName`
+   is optional: with it the site only answers for that name (SNI), and the certificate must cover it.
+
+   Before it changes anything, the script checks the certificate and that no other program or site uses the
+   port. Then it:
    - creates the `svc-servermcp` account (local Administrators);
    - creates an app pool with No Managed Code, AlwaysRunning, no idle timeout and the user profile loaded;
-   - creates an HTTPS site on port 8443;
+   - creates an HTTPS site on port 8443, and binds the certificate in http.sys;
    - locks down `App_Data`;
    - registers an Event Log source;
    - adds a firewall rule limited to `LocalSubnet` (change it with `-FirewallRemoteAddress`).
 
-   Re-run the script to update in place. It leaves `App_Data` and `appsettings.Production.json` untouched.
+   Last, it runs `Test-WindowsServerMcp.ps1`, which connects to the site from the server the way a browser
+   would. The install fails if the wrong certificate is served or the app does not answer. Run that script
+   yourself any time to check the site; it changes nothing.
+
+   Re-run the installer to update in place. Settings you do not pass again (port, host name, certificate,
+   firewall addresses, desktop agent) keep their current values. It leaves `App_Data` and
+   `appsettings.Production.json` untouched.
 4. Edit `appsettings.Production.json` on the server to add allowed client ranges and adjust the policy.
 5. Store the STS client secret, encrypted with machine DPAPI under `App_Data`. From an elevated prompt
    in the install folder:
@@ -281,11 +292,12 @@ Connection strings with passwords are refused in config. Store them as a secret 
 
 ### Desktop agent
 
-The installer registers the scheduled task "WindowsServerMcp Desktop Agent", which starts
-`DesktopAgent\WindowsServerMcp.DesktopAgent.exe` for each administrator who signs in. The agent needs the
-[.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0), which the Hosting Bundle does
-not include; without it the installer skips the task and says so. `-SkipDesktopAgent` leaves it out.
-Administrators already signed in get an agent at their next sign-in. Locked or disconnected sessions cannot
+The desktop tools need an agent in the administrator's session, and most servers do not need them. With
+`-InstallDesktopAgent`, the installer registers the scheduled task "WindowsServerMcp Desktop Agent", which
+starts `DesktopAgent\WindowsServerMcp.DesktopAgent.exe` for each administrator who signs in. The agent needs
+the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0), which the Hosting Bundle
+does not include; the installer refuses `-InstallDesktopAgent` without it. `-RemoveDesktopAgent` removes the
+task. Administrators already signed in get an agent at their next sign-in. Locked or disconnected sessions cannot
 be captured or driven, and UAC prompts and the lock screen are out of reach.
 
 ### Server browser
