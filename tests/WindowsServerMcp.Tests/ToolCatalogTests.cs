@@ -21,7 +21,7 @@ public sealed class ToolCatalogTests
     }
 
     private static IEnumerable<(MethodInfo Method, McpServerToolAttribute Attribute)> Tools() =>
-        new[] { typeof(WindowsToolsRegistration).Assembly, typeof(IisToolsRegistration).Assembly }
+        new[] { typeof(WindowsToolsRegistration).Assembly, typeof(IisToolsRegistration).Assembly, typeof(WindowsServerMcp.Core.Pairing.DeviceTools).Assembly }
             .SelectMany(a => a.GetTypes())
             .Where(t => t.GetCustomAttribute<McpServerToolTypeAttribute>() is not null)
             .SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))

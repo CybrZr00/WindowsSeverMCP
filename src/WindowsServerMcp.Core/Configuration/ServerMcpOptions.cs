@@ -16,6 +16,42 @@ public sealed class ServerMcpOptions
     public PolicyOptions Policy { get; set; } = new();
 
     public HealthOptions Health { get; set; } = new();
+
+    public StsOptions Sts { get; set; } = new();
+
+    public PairingOptions Pairing { get; set; } = new();
+}
+
+/// <summary>The OpenID Connect provider used for device pairing and admin/approval sign-in.</summary>
+public sealed class StsOptions
+{
+    /// <summary>Issuer URL, e.g. https://login.digital-jeeves.co.uk.</summary>
+    public string Authority { get; set; } = string.Empty;
+
+    public string ClientId { get; set; } = "windows-server-mcp";
+
+    /// <summary>
+    /// Client secret. Leave empty on servers and store it encrypted instead:
+    /// <c>WindowsServerMcp.Host.exe secrets set sts-client-secret</c>. On a dev box, user-secrets works.
+    /// </summary>
+    public string? ClientSecret { get; set; }
+
+    public string Scope { get; set; } = "openid profile roles offline_access";
+
+    /// <summary>Claim type carrying roles in tokens and userinfo.</summary>
+    public string RoleClaimType { get; set; } = "role";
+}
+
+public sealed class PairingOptions
+{
+    /// <summary>Allow new devices to pair. Existing devices keep working when this is off.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>A device key expires after this many days without use (sliding).</summary>
+    public int KeyLifetimeDays { get; set; } = 90;
+
+    /// <summary>How often each device's STS grant is re-checked (refresh token + role).</summary>
+    public int RevalidationHours { get; set; } = 24;
 }
 
 public sealed class NetworkOptions

@@ -12,7 +12,7 @@ The full design and phase plan is in [docs/plan.md](docs/plan.md).
 | Phase | Scope | State |
 |---|---|---|
 | 0 | Foundation: stateless MCP endpoint, IP allow list, device-key auth seam, audit, risk-tier policy, IIS `web.config`, installer | **done** |
-| 1 | Device-flow pairing against the STS, device store, `/devices` page | next (needs the STS client, see below) |
+| 1 | Device-flow pairing against the STS, device store, daily re-check, `/devices` page, encrypted secret store | **done** |
 | 2 | Services, event logs, CPU/memory/disks, `server_health` | **done** |
 | 3 | IIS sites, app pools, worker processes, W3C logs, ASP.NET Core stdout, config, certificates | **done** |
 | 4 | Approval page (fresh STS login), file/config read and edit with backups | planned |
@@ -31,9 +31,23 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
 - **IP allow list.** Loopback and the server's own *private* NIC subnets are allowed by default, plus
   any configured ranges. Public NIC subnets are never auto-allowed. Any other address gets a 403
   before authentication runs.
-- **Device keys.** `Authorization: Bearer smcp_…`. Only a SHA-256 hash is stored. Until pairing lands
-  (Phase 1), development keys are accepted **from loopback only**. There is deliberately no OAuth
-  discovery endpoint: Claude Code ignores configured headers when a server advertises one.
+- **Device keys.** `Authorization: Bearer smcp_…`, issued by pairing (below). Only a SHA-256 hash is
+  stored. Every request is checked against the device store, so a revocation takes effect at once.
+  A key expires after 90 days without use. Loopback-only development keys are still available
+  for local testing. There is deliberately no OAuth discovery endpoint: Claude Code ignores
+  configured headers when a server advertises one.
+- **Pairing (device flow).**
+  1. You start pairing from the client machine.
+  2. The server asks the STS for a device code.
+  3. You approve it at the STS with your normal login and 2FA.
+  4. The server checks that you hold the `ServerMcpAdmin` role, then hands the key over once, only to
+     the IP that started the pairing.
+- **Daily re-check.** Once a day the server redeems each device's refresh token. If the account is
+  disabled, the grant is revoked, or the role is removed, the device is revoked. An STS outage only
+  defers the check.
+- **Device management.** `/devices` lists and revokes devices. It needs a fresh STS sign-in
+  (`prompt=login`) by someone with the role. Pairings and revocations are written to the
+  Windows Application log (source `WindowsServerMcp`, events 1001-1004).
 - **Risk tiers.** Every tool declares one of four tiers, and a unit test enforces that:
 
   | Tier | Examples | Default policy |
@@ -52,9 +66,10 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   records the device, the user, the client IP, the tier, the outcome, the duration and a hash of the
   arguments. Secret-looking argument values are masked.
 
-## Tools (27)
+## Tools (28)
 
 - **Health:** `server_health` (start here)
+- **Devices:** `devices_list`
 - **System:** `server_info`, `system_resources`, `processes_top`, `certificates_list`
 - **Services:** `services_list`, `service_get`, `service_start`, `service_stop`, `service_restart`, `service_set_start_type`
 - **Event logs:** `eventlog_summary`, `eventlog_query`, `eventlog_list_logs`
@@ -75,7 +90,13 @@ dotnet build
 dotnet test
 ```
 
-Run locally with a loopback-only development key:
+For pairing on a dev box, put the STS client secret in user-secrets:
+
+```powershell
+$s = Read-Host -AsSecureString 'STS client secret'; dotnet user-secrets --project src/WindowsServerMcp.Host set "ServerMcp:Sts:ClientSecret" ([Net.NetworkCredential]::new('', $s).Password)
+```
+
+Or run locally with a loopback-only development key:
 
 ```powershell
 dotnet run --project src/WindowsServerMcp.Host -- devkey new
@@ -122,10 +143,30 @@ Run the console host from an elevated terminal to try those tools.
 
    Re-run the script to update in place. It leaves `App_Data` and `appsettings.Production.json` untouched.
 4. Edit `appsettings.Production.json` on the server to add allowed client ranges and adjust the policy.
+5. Store the STS client secret, encrypted with machine DPAPI under `App_Data`. From an elevated prompt
+   in the install folder:
+
+   ```powershell
+   .\WindowsServerMcp.Host.exe secrets set sts-client-secret
+   ```
+
+   It prompts for the value. Then recycle the app pool.
 
 If the servers use a private CA, set `NODE_EXTRA_CA_CERTS` on the client so Claude Code trusts the certificate.
 
-## STS setup for pairing (Phase 1)
+## Pair a device
+
+From the machine the agent runs on, either open `https://<server>:8443/pair` in a browser, or run:
+
+```powershell
+.\tools\Pair-WindowsServerMcp.ps1 -Server https://<server>:8443 -AddToClaudeCode
+```
+
+Approve the code at the STS. The script then registers the server with Claude Code; without
+`-AddToClaudeCode` it prints the key and a `.mcp.json` snippet for other clients. Pair once per
+server. Revoke devices at `https://<server>:8443/devices`.
+
+## STS setup
 
 In the STS admin (`https://idadmin.digital-jeeves.co.uk`):
 
@@ -134,8 +175,13 @@ In the STS admin (`https://idadmin.digital-jeeves.co.uk`):
   - a client secret;
   - scopes `openid profile roles offline_access`;
   - offline access allowed;
-  - `AlwaysIncludeUserClaimsInIdToken`;
-  - redirect URI `https://<server>:8443/signin-oidc` for each server;
+  - `AlwaysIncludeUserClaimsInIdToken`; otherwise roles are read from userinfo;
+  - redirect URI `https://<server>:8443/signin-oidc` for each server, plus `https://localhost:8443/signin-oidc` for development;
   - device code lifetime 300 s.
-- **Role:** `ServerMcpAdmin`, assigned to your user. Your account should have 2FA enabled, because the
-  approval flow forces a fresh login.
+- **Refresh tokens:** use `RefreshTokenExpiration = Sliding` with a sliding lifetime of at least a few days
+  (the server refreshes daily). Set `AbsoluteRefreshTokenLifetime` to `0` or to at least the device key
+  lifetime (90 days). IdentityServer's default is an absolute 30 days. With that default, every device
+  is revoked a month after pairing, with `invalid_grant`. `OneTimeOnly` usage is fine, because the server
+  keeps the rotated token.
+- **Role:** `ServerMcpAdmin`, assigned to your user. Your account should have 2FA enabled, because
+  admin sign-in forces a fresh login.

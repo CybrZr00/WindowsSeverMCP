@@ -1,0 +1,121 @@
+@page
+@{
+    ViewData["Title"] = "Pair a device";
+}
+<div class="panel">
+    <h1>Pair a device</h1>
+    <p>Give this machine a name, then approve the code at your STS. The key is shown once at the end. Treat it like a password.</p>
+
+    <form id="start">
+        <label for="name">Device name</label>
+        <div class="row">
+            <input id="name" type="text" required maxlength="64" placeholder="e.g. mark-laptop" autocomplete="off">
+            <button type="submit" id="startButton">Start pairing</button>
+        </div>
+        <p class="muted">Letters, digits, spaces and . _ - ( ). You'll see this name in the device list and the audit log.</p>
+    </form>
+
+    <section id="approve" hidden>
+        <h2>Approve at the STS</h2>
+        <p>Open your STS, sign in, and confirm this code:</p>
+        <div class="code" id="code"></div>
+        <p><a id="verify" class="button" target="_blank" rel="noopener noreferrer">Open the STS</a></p>
+        <p class="muted">Only approve a code you started on this page. The code expires at <span id="expires"></span>.</p>
+        <p id="waiting">Waiting for approval…</p>
+    </section>
+
+    <section id="done" hidden>
+        <h2 class="ok">Paired</h2>
+        <p id="doneMessage"></p>
+        <div id="keyBlock">
+            <label>Device key (shown only once)</label>
+            <div class="row"><pre id="key" style="flex:1;margin:0"></pre><button class="secondary" data-copy="key">Copy</button></div>
+            <h2>Claude Code</h2>
+            <div class="row"><pre id="claude" style="flex:1;margin:0"></pre><button class="secondary" data-copy="claude">Copy</button></div>
+            <h2>Other MCP clients (.mcp.json)</h2>
+            <div class="row"><pre id="json" style="flex:1;margin:0"></pre><button class="secondary" data-copy="json">Copy</button></div>
+        </div>
+    </section>
+
+    <section id="failed" hidden>
+        <h2 class="bad">Not paired</h2>
+        <p id="failure"></p>
+        <p><a href="~/pair">Start again</a></p>
+    </section>
+</div>
+
+<script>
+(() => {
+    const $ = id => document.getElementById(id);
+    const startUrl = '@Url.Content("~/pair/start")';
+    const statusUrl = id => '@Url.Content("~/pair/status/")' + encodeURIComponent(id);
+
+    function fail(message) {
+        $('approve').hidden = true;
+        $('failed').hidden = false;
+        $('failure').textContent = message;
+    }
+
+    async function poll(id) {
+        let body;
+        try {
+            const response = await fetch(statusUrl(id), { cache: 'no-store' });
+            body = await response.json();
+            if (!response.ok) { fail(body.error || ('HTTP ' + response.status)); return; }
+        } catch (e) {
+            setTimeout(() => poll(id), 5000);
+            return;
+        }
+
+        if (body.status === 'pending') {
+            setTimeout(() => poll(id), Math.max(body.retryAfter || 5, 1) * 1000);
+            return;
+        }
+
+        if (body.status !== 'completed') { fail(body.message || body.status); return; }
+
+        $('approve').hidden = true;
+        $('done').hidden = false;
+        $('doneMessage').textContent = `${body.deviceName} is paired for ${body.owner}. ${body.message}`;
+        if (body.key) {
+            $('key').textContent = body.key;
+            $('claude').textContent = body.claudeCommand;
+            $('json').textContent = JSON.stringify(body.mcpJson, null, 2);
+        } else {
+            $('keyBlock').hidden = true;
+        }
+    }
+
+    document.querySelectorAll('[data-copy]').forEach(button => button.addEventListener('click', async () => {
+        await navigator.clipboard.writeText($(button.dataset.copy).textContent);
+        button.textContent = 'Copied';
+        setTimeout(() => button.textContent = 'Copy', 1500);
+    }));
+
+    $('start').addEventListener('submit', async event => {
+        event.preventDefault();
+        $('startButton').disabled = true;
+        let body;
+        try {
+            const response = await fetch(startUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ deviceName: $('name').value.trim() })
+            });
+            body = await response.json();
+            if (!response.ok) { $('startButton').disabled = false; fail(body.error || ('HTTP ' + response.status)); return; }
+        } catch (e) {
+            $('startButton').disabled = false;
+            fail('Could not reach this server: ' + e.message);
+            return;
+        }
+
+        $('start').hidden = true;
+        $('approve').hidden = false;
+        $('code').textContent = body.userCode;
+        $('verify').href = body.verificationUriComplete || body.verificationUri;
+        $('expires').textContent = new Date(Date.now() + body.expiresIn * 1000).toLocaleTimeString();
+        setTimeout(() => poll(body.pairingId), Math.max(body.interval || 5, 1) * 1000);
+    });
+})();
+</script>

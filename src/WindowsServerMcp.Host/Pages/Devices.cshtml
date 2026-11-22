@@ -1,0 +1,71 @@
+@page
+@model DevicesModel
+@{
+    ViewData["Title"] = "Paired devices";
+}
+<div class="panel">
+    <h1>Paired devices</h1>
+    @if (Model.Message is { } message)
+    {
+        <div class="message">@message</div>
+    }
+    <p class="muted">
+        Each device holds its own key. Revoking takes effect on the device's next request and also revokes its STS grant.
+        @if (Model.ShowAll)
+        {
+            <a href="?all=false">Hide revoked</a>
+        }
+        else
+        {
+            <a href="?all=true">Show revoked</a>
+        }
+    </p>
+
+    @if (Model.Devices.Count == 0)
+    {
+        <p>No devices are paired yet. <a href="~/pair">Pair one</a>.</p>
+    }
+    else
+    {
+        <table>
+            <thead>
+            <tr><th>Device</th><th>Owner</th><th>Paired</th><th>Last used</th><th>Expires</th><th>Status</th><th></th></tr>
+            </thead>
+            <tbody>
+            @foreach (var device in Model.Devices)
+            {
+                <tr>
+                    <td><strong>@device.Name</strong><br><span class="muted mono" style="padding:0;background:none">@device.Id · @device.KeyPrefix</span></td>
+                    <td>@device.Owner</td>
+                    <td>@device.Paired.ToString("g")<br><span class="muted">from @device.PairedFromIp</span></td>
+                    <td>@(device.LastUsed?.ToString("g") ?? "never")<br><span class="muted">@device.LastIp</span></td>
+                    <td>@device.Expires.ToString("d")<br><span class="muted">checked @(device.LastRevalidated?.ToString("g") ?? "never")</span></td>
+                    <td>
+                        @if (device.Active)
+                        {
+                            <span class="ok">active</span>
+                        }
+                        else if (device.Revoked is not null)
+                        {
+                            <span class="bad">revoked</span><br><span class="muted">@device.RevokedReason</span>
+                        }
+                        else
+                        {
+                            <span class="warn">expired</span>
+                        }
+                    </td>
+                    <td>
+                        @if (device.Revoked is null)
+                        {
+                            <form method="post" asp-page-handler="Revoke" onsubmit="return confirm('Revoke this device? Its key stops working immediately.')">
+                                <input type="hidden" name="id" value="@device.Id">
+                                <button class="danger" type="submit">Revoke</button>
+                            </form>
+                        }
+                    </td>
+                </tr>
+            }
+            </tbody>
+        </table>
+    }
+</div>

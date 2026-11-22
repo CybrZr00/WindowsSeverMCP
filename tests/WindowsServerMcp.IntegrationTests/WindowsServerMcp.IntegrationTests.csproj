@@ -17,6 +17,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\TestFakes.cs" Link="Shared\TestFakes.cs" />
     <Using Include="Xunit" />
   </ItemGroup>
 

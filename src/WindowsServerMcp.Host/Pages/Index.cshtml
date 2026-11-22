@@ -1,0 +1,16 @@
+@page
+@{
+    ViewData["Title"] = "Windows Server MCP";
+    var baseUrl = $"{Request.Scheme}://{Request.Host}{Request.PathBase}";
+}
+<div class="panel">
+    <h1>Windows Server MCP on @Environment.MachineName</h1>
+    <p>This server lets an AI agent (Claude Code or any MCP client) check and manage this machine, within the limits set by its policy.</p>
+    <h2>MCP endpoint</h2>
+    <div class="mono">@baseUrl/mcp</div>
+    <p class="muted">It needs a device key in the <code>Authorization: Bearer</code> header.</p>
+    <div class="row">
+        <a class="button" href="~/pair">Pair a device</a>
+        <a href="~/devices">Manage paired devices</a>
+    </div>
+</div>

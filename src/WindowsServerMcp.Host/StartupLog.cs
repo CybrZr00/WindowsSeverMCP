@@ -28,7 +28,27 @@ internal static partial class StartupLog
         {
             LogNotElevated(logger);
         }
+
+        var secrets = services.GetRequiredService<WindowsServerMcp.Core.Secrets.ISecretStore>();
+        if (string.IsNullOrEmpty(options.Sts.Authority))
+        {
+            LogPairingUnconfigured(logger, "ServerMcp:Sts:Authority is empty");
+        }
+        else if (WindowsServerMcp.Core.Sts.StsClient.ResolveClientSecret(options.Sts, secrets) is null)
+        {
+            LogPairingUnconfigured(logger, $"no client secret; run 'WindowsServerMcp.Host.exe secrets set {WindowsServerMcp.Core.Secrets.SecretNames.StsClientSecret}'");
+        }
+        else
+        {
+            LogPairing(logger, options.Sts.Authority, options.Sts.ClientId, options.Pairing.Enabled);
+        }
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Pairing and admin sign-in are not configured: {Reason}")]
+    private static partial void LogPairingUnconfigured(ILogger logger, string reason);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "STS {Authority} as client {ClientId}; new pairings enabled={Enabled}")]
+    private static partial void LogPairing(ILogger logger, string authority, string clientId, bool enabled);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Windows Server MCP {Version} started ({Mode}) as {Identity}, elevated={Elevated}, data={DataDirectory}")]
     private static partial void LogStarted(ILogger logger, string version, HostingMode mode, string identity, bool elevated, string dataDirectory);

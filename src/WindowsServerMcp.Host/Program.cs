@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Options;
@@ -8,6 +9,7 @@ using Serilog;
 using WindowsServerMcp.Core;
 using WindowsServerMcp.Core.Configuration;
 using WindowsServerMcp.Core.Network;
+using WindowsServerMcp.Core.Pairing;
 using WindowsServerMcp.Core.Policy;
 using WindowsServerMcp.Host;
 using WindowsServerMcp.Tools.Iis;
@@ -34,7 +36,10 @@ builder.Services.AddSingleton(hostInfo);
 
 builder.Host.UseSerilog((context, services, logger) => SerilogSetup.Configure(logger, context.Configuration, hostInfo));
 
-builder.Services.AddServerMcpCore(builder.Configuration);
+builder.Services.AddServerMcpCore(builder.Configuration, hostInfo);
+builder.Services.AddAdminAuthentication(builder.Configuration);
+builder.Services.AddPairingRateLimits();
+builder.Services.AddRazorPages();
 builder.Services.AddWindowsTools();
 builder.Services.AddIisTools();
 
@@ -53,6 +58,7 @@ builder.Services
     // band, so nothing needs server-to-client requests (elicitation, sampling).
     .WithHttpTransport(o => o.SessionMode = HttpServerSessionMode.Stateless)
     .WithRequestFilters(filters => filters.AddCallToolFilter(ToolGateway.Wrap))
+    .WithToolsFromAssembly(typeof(DeviceTools).Assembly, ToolJson.Options)
     .WithToolsFromAssembly(typeof(WindowsToolsRegistration).Assembly, ToolJson.Options)
     .WithToolsFromAssembly(typeof(IisToolsRegistration).Assembly, ToolJson.Options);
 
@@ -74,13 +80,24 @@ if (networkOptions.KnownProxies.Count > 0)
 }
 
 app.UseMiddleware<IpAllowListMiddleware>();
+app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 
 app.MapGet("/healthz", (HttpContext context) =>
         context.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip) ? Results.Text("ok") : Results.NotFound())
     .AllowAnonymous();
 
+app.MapGet("/signout", async (HttpContext context) =>
+    {
+        await context.SignOutAsync(AdminAuthentication.CookieScheme);
+        return Results.Redirect("~/");
+    })
+    .AllowAnonymous();
+
+app.MapPairingApi();
+app.MapRazorPages();
 app.MapMcp("/mcp").RequireAuthorization(McpPolicies.Mcp);
 
 StartupLog.Write(app.Services, hostInfo);
