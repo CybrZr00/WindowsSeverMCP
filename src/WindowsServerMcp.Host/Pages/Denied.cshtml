@@ -1,0 +1,13 @@
+@page
+@using Microsoft.Extensions.Options
+@using WindowsServerMcp.Core.Configuration
+@inject IOptions<ServerMcpOptions> Options
+@{
+    ViewData["Title"] = "Access denied";
+}
+<div class="panel">
+    <h1 class="bad">Access denied</h1>
+    <p>You are signed in as <strong>@(User.Identity?.Name ?? "unknown")</strong>, but this page needs the
+        <strong>@Options.Value.Auth.RequiredRole</strong> role at the STS.</p>
+    <p><a href="~/signout">Sign out</a> and sign in with another account, or ask for the role to be granted.</p>
+</div>

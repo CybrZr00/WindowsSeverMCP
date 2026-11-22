@@ -32,6 +32,8 @@ bld/
 [Oo]ut/
 [Ll]og/
 [Ll]ogs/
+# ...but not source folders that happen to be called Logs
+!src/**/[Ll]ogs/
 
 # Visual Studio 2015/2017 cache/options directory
 .vs/
@@ -361,3 +363,11 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Windows Server MCP
+/artifacts/
+**/App_Data/
+appsettings.Production.json
+
+
+# Agent worktrees
+.claude/worktrees/

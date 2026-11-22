@@ -1,0 +1,26 @@
+@page "/signin-error"
+@using System.Text.RegularExpressions
+@{
+    ViewData["Title"] = "Sign-in failed";
+    // Only a short OAuth-style code is echoed, never free text from the query string.
+    var raw = Request.Query["error"].ToString();
+    var code = Regex.IsMatch(raw, "^[a-z_]{1,40}$") ? raw : "signin_failed";
+    var explanation = code switch
+    {
+        "access_denied" => "The sign-in was cancelled or declined at the STS.",
+        "stale_login" => "The STS did not report a fresh sign-in. This server needs you to log in again each time, so the STS's two-factor check runs.",
+        "login_required" or "interaction_required" => "The STS needs you to sign in again.",
+        "unauthorized_client" => "The STS client 'windows-server-mcp' is not allowed to use the authorization code flow. Enable it in the STS admin.",
+        "invalid_request" or "invalid_scope" => "The STS rejected the sign-in request. Check the client's redirect URIs and allowed scopes.",
+        _ => "The sign-in did not complete.",
+    };
+}
+<div class="panel">
+    <h1 class="bad">Sign-in failed</h1>
+    <p>@explanation</p>
+    <p class="muted">Error code: <code>@code</code>. Full details are in this server's log (App_Data\logs).</p>
+    <div class="row">
+        <a class="button" href="~/devices">Try again</a>
+        <a href="~/">Home</a>
+    </div>
+</div>

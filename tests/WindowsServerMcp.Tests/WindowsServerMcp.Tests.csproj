@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\WindowsServerMcp.Core\WindowsServerMcp.Core.csproj" />
+    <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Windows\WindowsServerMcp.Tools.Windows.csproj" />
+    <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Iis\WindowsServerMcp.Tools.Iis.csproj" />
+    <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Sql\WindowsServerMcp.Tools.Sql.csproj" />
+    <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Browser\WindowsServerMcp.Tools.Browser.csproj" />
+    <ProjectReference Include="..\..\src\WindowsServerMcp.Tools.Desktop\WindowsServerMcp.Tools.Desktop.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\TestFakes.cs" Link="Shared\TestFakes.cs" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+</Project>

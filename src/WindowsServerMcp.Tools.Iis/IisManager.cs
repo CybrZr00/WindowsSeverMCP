@@ -1,0 +1,334 @@
+using System.Runtime.InteropServices;
+using System.Xml.Linq;
+using Microsoft.Web.Administration;
+using Microsoft.Win32;
+using ModelContextProtocol;
+using WindowsServerMcp.Core.Hosting;
+using WindowsServerMcp.Core.Security;
+using WindowsServerMcp.Tools.Windows.Certificates;
+
+namespace WindowsServerMcp.Tools.Iis;
+
+/// <summary>
+/// IIS inventory and control through Microsoft.Web.Administration. A fresh ServerManager is
+/// opened per call (it caches configuration), and COM/access errors become readable messages.
+/// </summary>
+public sealed class IisManager(ServerMcpHostInfo host, CertificateStoreReader certificates)
+{
+    private const int AccessDenied = unchecked((int)0x80070005);
+    private const int ServiceNotStarted = unchecked((int)0x80070426);
+
+    /// <summary>The InetStp key exists whenever the Web Server role is installed, and is readable without elevation.</summary>
+    public bool IsInstalled
+    {
+        get
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\InetStp");
+            return key?.GetValue("MajorVersion") is not null;
+        }
+    }
+
+    public string? Version
+    {
+        get
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\InetStp");
+            return key?.GetValue("VersionString") as string;
+        }
+    }
+
+    /// <summary>The app pool this MCP runs in, when hosted by IIS.</summary>
+    public string? OwnAppPool => host.Mode == HostingMode.Iis ? host.AppPoolName : null;
+
+    public T Use<T>(Func<ServerManager, T> action)
+    {
+        if (!IsInstalled)
+        {
+            throw new McpException("IIS is not installed on this server.");
+        }
+
+        try
+        {
+            using var manager = new ServerManager();
+            return action(manager);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw new McpException("Access denied reading IIS configuration. The MCP process must run as an administrator.");
+        }
+        catch (COMException ex) when (ex.HResult == AccessDenied)
+        {
+            throw new McpException("Access denied by IIS. The MCP process must run as an administrator.");
+        }
+        catch (COMException ex) when (ex.HResult == ServiceNotStarted)
+        {
+            throw new McpException("The IIS service (W3SVC/WAS) is not running, so sites and app pools cannot be controlled. Check services_list for W3SVC and WAS.");
+        }
+        catch (COMException ex)
+        {
+            throw new McpException($"IIS reported an error (0x{ex.HResult:X8}): {ex.Message.Trim()}");
+        }
+    }
+
+    public IReadOnlyList<IisSiteSummary> ListSites() => Use(manager => manager.Sites.Select(s => Summarize(manager, s)).ToList());
+
+    public IisSiteDetail GetSite(string name) => Use(manager =>
+    {
+        var site = FindSite(manager, name);
+        var (logDirectory, logFormat, loggingEnabled) = LogSettings(manager, site);
+        var poolStates = manager.ApplicationPools.ToDictionary(p => p.Name, p => SafeState(() => p.State), StringComparer.OrdinalIgnoreCase);
+
+        var applications = site.Applications.Select(app =>
+        {
+            var root = app.VirtualDirectories["/"]?.PhysicalPath;
+            var physical = root is null ? null : Environment.ExpandEnvironmentVariables(root);
+            return new IisApplicationInfo(
+                app.Path,
+                app.ApplicationPoolName,
+                poolStates.GetValueOrDefault(app.ApplicationPoolName),
+                physical,
+                app.VirtualDirectories.Select(v => new IisVirtualDirectoryInfo(v.Path, Environment.ExpandEnvironmentVariables(v.PhysicalPath ?? string.Empty))).ToList(),
+                physical is null ? null : ReadAspNetCore(physical));
+        }).ToList();
+
+        return new IisSiteDetail(Summarize(manager, site), logDirectory, logFormat, loggingEnabled, applications);
+    });
+
+    public IReadOnlyList<IisAppPoolInfo> ListAppPools() => Use(manager =>
+    {
+        var appsByPool = manager.Sites
+            .SelectMany(s => s.Applications.Select(a => (Pool: a.ApplicationPoolName, Label: $"{s.Name}{(a.Path == "/" ? string.Empty : a.Path)}")))
+            .ToLookup(x => x.Pool, x => x.Label, StringComparer.OrdinalIgnoreCase);
+
+        return manager.ApplicationPools.Select(pool => new IisAppPoolInfo(
+            Name: pool.Name,
+            State: SafeState(() => pool.State),
+            Runtime: string.IsNullOrEmpty(pool.ManagedRuntimeVersion) ? "No Managed Code" : pool.ManagedRuntimeVersion,
+            Pipeline: pool.ManagedPipelineMode.ToString(),
+            Identity: pool.ProcessModel.IdentityType == ProcessModelIdentityType.SpecificUser
+                ? pool.ProcessModel.UserName
+                : pool.ProcessModel.IdentityType.ToString(),
+            StartMode: pool.StartMode.ToString(),
+            AutoStart: pool.AutoStart,
+            Enable32Bit: pool.Enable32BitAppOnWin64,
+            IdleTimeout: pool.ProcessModel.IdleTimeout == TimeSpan.Zero ? "never" : pool.ProcessModel.IdleTimeout.ToString(),
+            PeriodicRestart: pool.Recycling.PeriodicRestart.Time == TimeSpan.Zero ? "never" : pool.Recycling.PeriodicRestart.Time.ToString(),
+            RapidFail: new RapidFailInfo(pool.Failure.RapidFailProtection, pool.Failure.RapidFailProtectionMaxCrashes, pool.Failure.RapidFailProtectionInterval.ToString()),
+            WorkerProcesses: SafeList(() => pool.WorkerProcesses.Select(w => new IisWorkerProcessInfo(w.ProcessId, w.AppPoolName, w.State.ToString(), null)).ToList()),
+            Applications: appsByPool[pool.Name].ToList(),
+            IsThisMcp: IsOwnPool(pool.Name))).ToList();
+    });
+
+    public IReadOnlyList<IisWorkerProcessInfo> WorkerProcesses(bool includeRequests, int minElapsedMs) => Use(manager =>
+        manager.WorkerProcesses.Select(w => new IisWorkerProcessInfo(
+            w.ProcessId,
+            w.AppPoolName,
+            w.State.ToString(),
+            includeRequests ? Requests(w, minElapsedMs) : null)).ToList());
+
+    public IisControlResult SiteControl(string name, bool start) => Use(manager =>
+    {
+        var site = FindSite(manager, name);
+        var previous = SafeState(() => site.State);
+        if (!start && SiteUsesOwnPool(site))
+        {
+            throw new McpException($"Refusing to stop site '{site.Name}': it hosts this MCP server.");
+        }
+
+        var state = start ? site.Start() : site.Stop();
+        return new IisControlResult(site.Name, previous, state.ToString(), $"{(start ? "Started" : "Stopped")} site '{site.Name}'.");
+    });
+
+    public IisControlResult AppPoolControl(string name, string action) => Use(manager =>
+    {
+        var pool = manager.ApplicationPools.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            ?? throw new McpException($"No app pool named '{name}'. Use iis_app_pools_list.");
+        var previous = SafeState(() => pool.State);
+
+        if (action != "start" && IsOwnPool(pool.Name))
+        {
+            throw new McpException($"Refusing to {action} app pool '{pool.Name}': it hosts this MCP server, and the request would be cut off.");
+        }
+
+        var state = action switch
+        {
+            "start" => pool.Start(),
+            "stop" => pool.Stop(),
+            "recycle" => pool.Recycle(),
+            _ => throw new McpException($"Unknown app pool action '{action}'."),
+        };
+
+        var verb = action switch { "start" => "Started", "stop" => "Stopped", _ => "Recycled" };
+        return new IisControlResult(pool.Name, previous, state.ToString(), $"{verb} app pool '{pool.Name}'.");
+    });
+
+    internal static Site FindSite(ServerManager manager, string name) =>
+        manager.Sites.FirstOrDefault(s => s.Name.Equals(name?.Trim(), StringComparison.OrdinalIgnoreCase))
+        ?? (long.TryParse(name, out var id) ? manager.Sites.FirstOrDefault(s => s.Id == id) : null)
+        ?? throw new McpException($"No IIS site named '{name}'. Use iis_sites_list.");
+
+    /// <summary>Effective log directory (…\W3SVC{id}), format and enabled flag, honouring siteDefaults.</summary>
+    internal static (string? Directory, string Format, bool Enabled) LogSettings(ServerManager manager, Site site)
+    {
+        var logFile = site.LogFile;
+        var defaults = manager.SiteDefaults.LogFile;
+        var directory = logFile.GetAttribute("directory").IsInheritedFromDefaultValue ? defaults.Directory : logFile.Directory;
+        var format = logFile.GetAttribute("logFormat").IsInheritedFromDefaultValue ? defaults.LogFormat : logFile.LogFormat;
+        var enabled = logFile.GetAttribute("enabled").IsInheritedFromDefaultValue ? defaults.Enabled : logFile.Enabled;
+        var path = string.IsNullOrWhiteSpace(directory) ? null : Path.Combine(Environment.ExpandEnvironmentVariables(directory), $"W3SVC{site.Id}");
+        return (path, format.ToString(), enabled);
+    }
+
+    internal bool IsOwnPool(string poolName) => OwnAppPool is { } own && own.Equals(poolName, StringComparison.OrdinalIgnoreCase);
+
+    internal bool SiteUsesOwnPool(Site site) => site.Applications.Any(a => IsOwnPool(a.ApplicationPoolName));
+
+    private IisSiteSummary Summarize(ServerManager manager, Site site)
+    {
+        var root = site.Applications["/"];
+        var physical = root?.VirtualDirectories["/"]?.PhysicalPath;
+        return new IisSiteSummary(
+            Id: site.Id,
+            Name: site.Name,
+            State: SafeState(() => site.State),
+            AutoStart: site.ServerAutoStart,
+            PhysicalPath: physical is null ? null : Environment.ExpandEnvironmentVariables(physical),
+            AppPool: root?.ApplicationPoolName,
+            Bindings: site.Bindings.Select(Describe).ToList(),
+            ApplicationCount: site.Applications.Count,
+            IsThisMcp: SiteUsesOwnPool(site));
+    }
+
+    private IisBindingInfo Describe(Binding binding)
+    {
+        string? ip = null;
+        int? port = null;
+        if (binding.Protocol is "http" or "https")
+        {
+            // bindingInformation is "ip:port:host"
+            var parts = binding.BindingInformation.Split(':');
+            if (parts.Length >= 2)
+            {
+                ip = parts[0];
+                port = int.TryParse(parts[1], out var p) ? p : null;
+            }
+        }
+
+        CertificateInfo? certificate = null;
+        string? note = null;
+        string? sslFlags = null;
+        if (binding.Protocol == "https")
+        {
+            sslFlags = SafeGet(() => binding.SslFlags.ToString());
+            var hash = SafeGet(() => binding.CertificateHash);
+            if (sslFlags?.Contains("CentralCertStore", StringComparison.Ordinal) == true)
+            {
+                note = "Certificate comes from the Central Certificate Store.";
+            }
+            else if (hash is null || hash.Length == 0)
+            {
+                note = "No certificate is bound.";
+            }
+            else
+            {
+                var thumbprint = Convert.ToHexString(hash);
+                var store = string.IsNullOrEmpty(binding.CertificateStoreName) ? "My" : binding.CertificateStoreName;
+                certificate = certificates.Find(thumbprint, store);
+                note = certificate is null ? $"Bound certificate {thumbprint} was not found in LocalMachine\\{store}." : null;
+            }
+        }
+
+        return new IisBindingInfo(binding.Protocol, binding.BindingInformation, string.IsNullOrEmpty(binding.Host) ? null : binding.Host,
+            port, ip, sslFlags, certificate, note);
+    }
+
+    internal static AspNetCoreInfo? ReadAspNetCore(string physicalPath)
+    {
+        var webConfig = Path.Combine(physicalPath, "web.config");
+        if (!File.Exists(webConfig))
+        {
+            return null;
+        }
+
+        try
+        {
+            var document = XDocument.Load(webConfig);
+            var element = document.Descendants("aspNetCore").FirstOrDefault();
+            if (element is null)
+            {
+                return null;
+            }
+
+            var variables = element.Descendants("environmentVariable")
+                .Where(e => e.Attribute("name") is not null)
+                .ToDictionary(
+                    e => (string)e.Attribute("name")!,
+                    e => SecretRedactor.RedactValue((string)e.Attribute("name")!, (string?)e.Attribute("value") ?? string.Empty),
+                    StringComparer.OrdinalIgnoreCase);
+
+            return new AspNetCoreInfo(
+                (string?)element.Attribute("hostingModel") ?? "outofprocess",
+                (string?)element.Attribute("processPath"),
+                (string?)element.Attribute("arguments"),
+                string.Equals((string?)element.Attribute("stdoutLogEnabled"), "true", StringComparison.OrdinalIgnoreCase),
+                (string?)element.Attribute("stdoutLogFile"),
+                variables);
+        }
+        catch (Exception ex) when (ex is System.Xml.XmlException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static List<IisRequestInfo> Requests(WorkerProcess worker, int minElapsedMs)
+    {
+        try
+        {
+            return worker.GetRequests(Math.Max(0, minElapsedMs))
+                .Select(r => new IisRequestInfo(r.Verb, r.Url, r.HostName, r.ClientIPAddr, r.TimeElapsed, r.CurrentModule, r.PipelineState.ToString()))
+                .OrderByDescending(r => r.ElapsedMs)
+                .ToList();
+        }
+        catch (COMException)
+        {
+            // Request Monitor (Web-Request-Monitor) not installed, or the worker exited.
+            return [];
+        }
+    }
+
+    internal static string SafeState(Func<ObjectState> read)
+    {
+        try
+        {
+            return read().ToString();
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or NotSupportedException)
+        {
+            return "Unknown";
+        }
+    }
+
+    private static List<T> SafeList<T>(Func<List<T>> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (COMException)
+        {
+            return [];
+        }
+    }
+
+    private static T? SafeGet<T>(Func<T> read)
+    {
+        try
+        {
+            return read();
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException)
+        {
+            return default;
+        }
+    }
+}

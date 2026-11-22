@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>@ViewData["Title"] · @Environment.MachineName</title>
+    <style>
+        :root { --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #5d6677; --line: #dde1e8; --accent: #2457c5; --ok: #1d7a46; --warn: #a15c00; --bad: #b3261e; --code: #eef1f6; }
+        @@media (prefers-color-scheme: dark) { :root { --bg: #14171d; --panel: #1c2028; --text: #e6e9ef; --muted: #9aa3b2; --line: #2d333f; --accent: #7aa2ff; --ok: #5cc98a; --warn: #f0b45a; --bad: #ff8a80; --code: #252a34; } }
+        * { box-sizing: border-box; }
+        body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+        header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
+        header strong { font-size: 16px; }
+        header nav { display: flex; gap: 16px; flex: 1; }
+        header .who { color: var(--muted); font-size: 13px; }
+        a { color: var(--accent); }
+        main { max-width: 960px; margin: 24px auto; padding: 0 16px; }
+        .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 20px 24px; margin-bottom: 20px; }
+        h1 { font-size: 22px; margin: 0 0 12px; }
+        h2 { font-size: 17px; margin: 20px 0 8px; }
+        .muted { color: var(--muted); }
+        label { display: block; font-weight: 600; margin-bottom: 6px; }
+        input[type=text] { width: 100%; max-width: 420px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
+        button, .button { display: inline-block; padding: 8px 16px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; font: inherit; font-weight: 600; cursor: pointer; text-decoration: none; }
+        button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+        button.danger { background: var(--bad); }
+        .code { font: 600 32px/1.2 Consolas, monospace; letter-spacing: 4px; padding: 12px 18px; background: var(--code); border-radius: 8px; display: inline-block; margin: 8px 0; }
+        pre, .mono { font: 13px/1.45 Consolas, monospace; background: var(--code); border-radius: 6px; padding: 10px 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+        table { width: 100%; border-collapse: collapse; font-size: 14px; }
+        th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+        th { color: var(--muted); font-weight: 600; }
+        .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+        .message { padding: 10px 14px; border-radius: 6px; background: var(--code); margin-bottom: 16px; }
+        .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    </style>
+</head>
+<body>
+<header>
+    <strong>Windows Server MCP · @Environment.MachineName</strong>
+    <nav>
+        <a href="~/">Home</a>
+        <a href="~/pair">Pair a device</a>
+        <a href="~/devices">Devices</a>
+    </nav>
+    @if (User.Identity?.IsAuthenticated == true && User.Identity.AuthenticationType != "DeviceKey")
+    {
+        <span class="who">Signed in as @User.Identity.Name · <a href="~/signout">sign out</a></span>
+    }
+</header>
+<main>
+    @RenderBody()
+</main>
+</body>
+</html>

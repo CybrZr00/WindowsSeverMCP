@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <!-- Windows-only by design: every tool talks to Windows APIs (SCM, Event Log, IIS). -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+    <!-- Tool methods are public members discovered by reflection; services are DI instances by design
+         (so they can move behind interfaces / a privileged broker later), hence CA1822 is off. -->
+    <NoWarn>$(NoWarn);CA1848;CA1515;CA1031;CA1305;CA1310;CA1307;CA1309;CA1311;CA1304;CA1862;CA1873;CA2007;CA1822</NoWarn>
+    <Version>0.1.0</Version>
+    <Company>Digital Jeeves</Company>
+    <Product>Windows Server MCP</Product>
+  </PropertyGroup>
+</Project>
