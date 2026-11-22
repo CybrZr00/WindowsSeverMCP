@@ -25,6 +25,9 @@ internal static class CliCommands
                 case "secrets":
                     exitCode = Secrets(args[1..]);
                     return true;
+                case "browser":
+                    exitCode = Browser(args[1..]);
+                    return true;
                 case "--help" or "-h" or "/?" or "help":
                     Help();
                     return true;
@@ -53,6 +56,7 @@ internal static class CliCommands
         Console.WriteLine("WindowsServerMcp.Host secrets remove <name>  delete a stored secret");
         Console.WriteLine("WindowsServerMcp.Host devkey new             generate a loopback-only development key");
         Console.WriteLine("WindowsServerMcp.Host devkey hash <key>      print the SHA-256 hash of a key");
+        Console.WriteLine("WindowsServerMcp.Host browser install        download Playwright's Chromium (for servers without Edge; then set Browser:Channel to chromium)");
         Console.WriteLine();
         Console.WriteLine($"Secrets live in <data directory>\\{SecretStore.FileName}; add --data <dir> to point somewhere else.");
         Console.WriteLine($"The STS client secret is '{SecretNames.StsClientSecret}'.");
@@ -125,6 +129,20 @@ internal static class CliCommands
         }
     }
 
+    private static int Browser(string[] args)
+    {
+        var (dataDirectory, rest) = ExtractDataOption(args);
+        if (rest.Length == 0 || !rest[0].Equals("install", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine("Usage: browser install  [--data <dir>]");
+            return 1;
+        }
+
+        var configured = LoadConfiguration()["ServerMcp:Browser:BrowsersPath"];
+        return WindowsServerMcp.Tools.Browser.BrowserInstaller.Install(
+            string.IsNullOrWhiteSpace(configured) ? WindowsServerMcp.Tools.Browser.BrowserHost.DefaultBrowsersPath(dataDirectory) : configured);
+    }
+
     /// <summary>
     /// The data directory the server uses when it runs from this folder (IIS or Windows service):
     /// ServerMcp:Storage:DataDirectory from appsettings.json / appsettings.Production.json, relative
@@ -139,16 +157,17 @@ internal static class CliCommands
             return (Path.GetFullPath(args[index + 1]), rest);
         }
 
-        var configuration = new ConfigurationBuilder()
-            .SetBasePath(AppContext.BaseDirectory)
-            .AddJsonFile("appsettings.json", optional: true)
-            .AddJsonFile("appsettings.Production.json", optional: true)
-            .AddEnvironmentVariables()
-            .Build();
-        var configured = configuration["ServerMcp:Storage:DataDirectory"];
+        var configured = LoadConfiguration()["ServerMcp:Storage:DataDirectory"];
         var directory = string.IsNullOrWhiteSpace(configured) ? "App_Data" : configured;
         return (Path.IsPathRooted(directory) ? directory : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, directory)), args);
     }
+
+    private static IConfiguration LoadConfiguration() => new ConfigurationBuilder()
+        .SetBasePath(AppContext.BaseDirectory)
+        .AddJsonFile("appsettings.json", optional: true)
+        .AddJsonFile("appsettings.Production.json", optional: true)
+        .AddEnvironmentVariables()
+        .Build();
 
     /// <summary>Reads the value from stdin when piped, otherwise from a masked prompt, never from the command line (shell history).</summary>
     private static string ReadSecretValue(string name)

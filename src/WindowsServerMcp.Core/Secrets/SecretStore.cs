@@ -109,7 +109,9 @@ public sealed partial class DpapiSecretFile(string path)
 
 /// <summary>
 /// Looks a secret up in the DPAPI file first, then in configuration under
-/// <c>ServerMcp:Secrets:{name}</c> (user-secrets on a dev box, or an environment variable).
+/// <c>ServerMcp:Secrets:{name}</c> (user-secrets on a dev box), then in an environment variable of
+/// the same name, but only for names listed in <c>ServerMcp:SecretsFromEnvironment</c>, so the
+/// rest of the process environment is never exposed.
 /// </summary>
 public sealed class SecretStore(ServerMcpHostInfo host, IConfiguration configuration) : ISecretStore
 {
@@ -119,9 +121,14 @@ public sealed class SecretStore(ServerMcpHostInfo host, IConfiguration configura
 
     public string? Find(string name)
     {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+
         try
         {
-            if (_file.Get(name) is { Length: > 0 } value)
+            if (DpapiSecretFile.IsValidName(name) && _file.Get(name) is { Length: > 0 } value)
             {
                 return value;
             }
@@ -131,7 +138,12 @@ public sealed class SecretStore(ServerMcpHostInfo host, IConfiguration configura
             // Encrypted on another machine (copied App_Data); fall through to configuration.
         }
 
-        return configuration[$"ServerMcp:Secrets:{name}"] is { Length: > 0 } configured ? configured : null;
+        if (configuration[$"ServerMcp:Secrets:{name}"] is { Length: > 0 } configured)
+        {
+            return configured;
+        }
+
+        return EnvironmentNames().Contains(name) && Environment.GetEnvironmentVariable(name) is { Length: > 0 } fromEnvironment ? fromEnvironment : null;
     }
 
     public IReadOnlyList<string> Names()
@@ -142,6 +154,18 @@ public sealed class SecretStore(ServerMcpHostInfo host, IConfiguration configura
             names.Add(child.Key);
         }
 
+        foreach (var name in EnvironmentNames().Where(n => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(n))))
+        {
+            names.Add(name);
+        }
+
         return names.ToList();
     }
+
+    private HashSet<string> EnvironmentNames() =>
+        configuration.GetSection("ServerMcp:SecretsFromEnvironment").GetChildren()
+            .Select(c => c.Value)
+            .OfType<string>()
+            .Where(v => v.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 }

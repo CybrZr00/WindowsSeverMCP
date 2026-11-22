@@ -151,12 +151,22 @@ deploy/Install-WindowsServerMcp.ps1, Update-WindowsServerMcp.ps1, appsettings.Pr
 - **Preview and run:** for DML, the preview runs inside a transaction and rolls back to capture the row counts. After approval it runs with `XACT_ABORT ON` and commits.
 - **`sql_health`:** database states, failed Agent jobs in the last 24 hours, blocking sessions, long-running queries and the age of the last backup. It feeds `server_health`.
 
-**Phase 6 — Server-side browser**
-- **Engine:** Playwright, preferring the installed Edge (`Channel="msedge"`), otherwise Chromium in a shared `PLAYWRIGHT_BROWSERS_PATH` set up by the installer. Headless, one context per device, closed after 10 idle minutes, downloads off.
-- **URL allow list:** loopback and the configured hosts (default: the two digital-jeeves STS hosts). The MCP's own sensitive paths are always blocked.
-- **Tools:** `browser_navigate`, `browser_snapshot` (ARIA snapshot with element refs), `browser_click`, `browser_type`, `browser_select`, `browser_press_key`, `browser_wait_for`, `browser_get_text`, `browser_screenshot` (image content), `browser_back` and `browser_close`.
-- **`browser_fill_secret(ref, secretName)`** types a secret without ever returning it.
-- Page content is marked untrusted in tool descriptions and results.
+**Phase 6 — Server-side browser** (done)
+- **Engine:** Playwright 1.65, preferring the installed Edge (`Channel="msedge"`). Otherwise Playwright's Chromium, installed with `WindowsServerMcp.Host.exe browser install` into `App_Data\browsers` (or `Browser:BrowsersPath`). Headless, one isolated context per device, closed after 10 idle minutes, downloads and service workers off.
+- **URL policy:** every request a page makes goes through a Playwright route.
+  - Pages must be http(s) on loopback or `Browser:AllowedHosts` (default: the two digital-jeeves STS hosts).
+  - The MCP's own `/approve`, `/pair`, `/devices`, `/signin-oidc` and `/mcp` paths are refused on every name that resolves to this machine. The STS's device-approval page (`/device`) is refused too, so the browser can never pair a device.
+  - The browser's User-Agent carries a random per-process marker, and the host returns 403 to any request bearing it, whatever host name or proxy it came through.
+- **Tiers:**
+  - Reading is Read tier: `browser_navigate`, `browser_snapshot` (text snapshot with `eN` element refs), `browser_get_text` (paged), `browser_screenshot` (JPEG image content), `browser_back`, `browser_wait_for`, `browser_status`, `browser_close`.
+  - Interacting is Operate tier but needs an approved session: `browser_click`, `browser_type`, `browser_select`, `browser_press_key`, `browser_fill_secret`. `browser_session_start(purpose, minutes)` is Write tier, so the user approves it once with a fresh 2FA sign-in, for up to `Browser:MaxSessionMinutes` (60). When the session ends, the device's browser is closed, so sign-in cookies never outlive the approval.
+- **Secrets:**
+  - `browser_fill_secret(element, secret)` types a named secret.
+  - Only names listed in `Browser:FillableSecrets` can be used, and only on the hosts listed for each. Default: `STS_USER` and `STS_PASSWORD`, on login.digital-jeeves.co.uk only.
+  - Environment variables count as secrets only when named in `ServerMcp:SecretsFromEnvironment`.
+  - Typed values are masked (raw, URL- and HTML-encoded) in snapshots, text, titles, URLs and errors, and blacked out in screenshots. `secrets_list` shows names only.
+- **Dialogs:** dismissed unless the click passes `acceptDialog`. Either way it is reported in the result's notes, as is a blocked navigation (the page stays where it was).
+- **Untrusted content:** page content is marked untrusted in tool descriptions and in every result.
 
 **Phase 7 — Toward WindowsMCP parity**
 - **PowerShell:** `powershell_run_readonly` parses the script AST and allows only `Get-*`/`Test-*` and pipeline cmdlets (Read tier). `powershell_run` is Destructive and approval-gated.

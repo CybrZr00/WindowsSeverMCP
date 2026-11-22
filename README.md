@@ -17,7 +17,7 @@ The full design and phase plan is in [docs/plan.md](docs/plan.md).
 | 3 | IIS sites, app pools, worker processes, W3C logs, ASP.NET Core stdout, config, certificates | **done** |
 | 4 | Approvals (fresh STS login with 2FA), file and config read/edit with diffs and backups | **done** |
 | 5 | SQL Server: catalog, read-only queries, approval-gated writes (ScriptDom-classified, dry run with row counts), health | **done** |
-| 6 | Server-side browser (Playwright) | planned |
+| 6 | Server-side browser (Playwright + Edge): allow-listed hosts, approved sessions for clicking and typing, secrets typed by name | **done** |
 | 7 | PowerShell, scheduled tasks, desktop automation (WindowsMCP parity) | planned |
 
 ## Security model
@@ -53,8 +53,8 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   | Tier | Examples | Default policy |
   |---|---|---|
   | Read | `server_health`, `services_list`, `iis_logs_summary` | runs |
-  | Operate | `service_restart`, `iis_app_pool_recycle` | runs, audited |
-  | Write | `config_set_json_value`, `fs_write`, `service_set_start_type`, `sql_execute` with INSERT/UPDATE…WHERE, `fs_read` with `revealSecrets` | needs approval |
+  | Operate | `service_restart`, `iis_app_pool_recycle`, `browser_click` (within an approved browser session) | runs, audited |
+  | Write | `config_set_json_value`, `fs_write`, `service_set_start_type`, `sql_execute` with INSERT/UPDATE…WHERE, `fs_read` with `revealSecrets`, `browser_session_start` | needs approval |
   | Destructive | `fs_delete`, `sql_execute` with DELETE/DROP/TRUNCATE/ALTER/dynamic SQL, and later arbitrary PowerShell | needs approval |
 
   A tool without a tier is treated as Destructive. `ServerMcp:Policy` adds a read-only kill switch,
@@ -98,6 +98,17 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
 
   BEGIN/COMMIT/ROLLBACK inside the batch are refused. Columns with secret-looking names are masked in
   results.
+- **Browser.** A headless Edge runs on the server for admin UIs that only answer there, such as the STS admin.
+  - **Where it can go:** pages on loopback or `Browser:AllowedHosts`, over http(s) only.
+  - **This server's own pages:** `/approve`, `/pair`, `/devices` and `/mcp` are refused under any name for this
+    machine. The host also returns 403 to any request carrying the browser's per-process User-Agent marker,
+    so the browser can never approve the agent's own actions. The STS device-approval page is refused too.
+  - **Clicking and typing:** reading needs nothing, but clicking and typing need an approved
+    `browser_session_start`, which you approve once with 2FA. When the approved time ends, the browser
+    is closed and its sign-ins are gone.
+  - **Secrets:** `browser_fill_secret` types a named secret (`STS_USER`, `STS_PASSWORD`). It only types
+    secrets listed in `Browser:FillableSecrets`, on the hosts listed for each. The value is masked in
+    everything returned, and blacked out in screenshots.
 - **Self-protection.** The server will not stop W3SVC or WAS while hosted in IIS, or its own service
   when running as a Windows service. It will not stop or recycle its own app pool or site, or touch
   services in `ProtectedServices`.
@@ -105,8 +116,12 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   records the device, the user, the client IP, the tier, the outcome, the duration and a hash of the
   arguments. Secret-looking argument values are masked.
 
-## Tools (49)
+## Tools (64)
 
+- **Server browser:**
+  - Read: `browser_navigate`, `browser_snapshot`, `browser_get_text`, `browser_screenshot`, `browser_back`, `browser_wait_for`, `browser_status`, `browser_close`
+  - Interact (approved session): `browser_session_start`, `browser_click`, `browser_type`, `browser_select`, `browser_press_key`, `browser_fill_secret`
+  - Secrets: `secrets_list` (names only)
 - **SQL Server:**
   - Catalog: `sql_connections_list`, `sql_databases_list`, `sql_schema`, `sql_describe_table`, `sql_object_definition`
   - Query and change: `sql_query`, `sql_execute`
@@ -230,6 +245,25 @@ Connection strings with passwords are refused in config. Store them as a secret 
 ```powershell
 .\WindowsServerMcp.Host.exe secrets set sql-crm
 ```
+
+### Server browser
+
+The browser uses the installed Microsoft Edge, in headless mode. A server without Edge can use Playwright's
+Chromium instead. Install it from an elevated prompt in the install folder (into `App_Data\browsers`), then set
+`ServerMcp:Browser:Channel` to `chromium`:
+
+```powershell
+.\WindowsServerMcp.Host.exe browser install
+```
+
+For the STS admin, give the app pool the sign-in it should use. Either set the `STS_USER` and
+`STS_PASSWORD` machine environment variables, which the server reads because
+`ServerMcp:SecretsFromEnvironment` lists them (run `iisreset` afterwards, because IIS caches the
+environment), or store them as secrets with lower-case names and list those under `Browser:FillableSecrets`. Use an STS account **without** `ServerMcpAdmin`. If that account
+has 2FA, the sign-in stops at the 2FA prompt.
+
+`AllowedHosts` in `appsettings.Production.json` merges with `appsettings.json` by position, so keep the two STS
+hosts first and add yours after them.
 
 ## Pair a device
 

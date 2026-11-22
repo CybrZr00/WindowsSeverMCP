@@ -26,6 +26,52 @@ public sealed class ServerMcpOptions
     public FilesOptions Files { get; set; } = new();
 
     public SqlOptions Sql { get; set; } = new();
+
+    public BrowserOptions Browser { get; set; } = new();
+
+    /// <summary>
+    /// Environment variables that may be used as named secrets (e.g. STS_USER, STS_PASSWORD), so a
+    /// value already in the server's environment can be typed by browser_fill_secret without being shown.
+    /// </summary>
+    public List<string> SecretsFromEnvironment { get; set; } = [];
+}
+
+public sealed class BrowserOptions
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Hosts pages may be opened from (exact, or *.example.com). Loopback is controlled by AllowLoopback.</summary>
+    public List<string> AllowedHosts { get; set; } = [];
+
+    /// <summary>Allow http(s)://localhost, 127.0.0.1 and ::1 (this MCP's own pages stay blocked).</summary>
+    public bool AllowLoopback { get; set; } = true;
+
+    /// <summary>Also refuse scripts, styles and images from hosts that are not allowed (stricter, may break CDN-hosted pages).</summary>
+    public bool BlockThirdPartyResources { get; set; }
+
+    /// <summary>"msedge" (the installed Edge, default), "chrome", or "chromium" for Playwright's own build (browser install).</summary>
+    public string Channel { get; set; } = "msedge";
+
+    /// <summary>Where Playwright's own browsers live when Channel is "chromium" (PLAYWRIGHT_BROWSERS_PATH).</summary>
+    public string? BrowsersPath { get; set; }
+
+    /// <summary>A device's browser is closed after this many idle minutes.</summary>
+    public int IdleMinutes { get; set; } = 10;
+
+    /// <summary>Clicking and typing need an approved browser_session_start; reading pages does not.</summary>
+    public bool RequireApprovedSession { get; set; } = true;
+
+    /// <summary>Longest browser session that can be approved.</summary>
+    public int MaxSessionMinutes { get; set; } = 60;
+
+    /// <summary>Accept invalid TLS certificates (internal sites with self-signed certificates).</summary>
+    public bool IgnoreCertificateErrors { get; set; }
+
+    /// <summary>
+    /// Secrets browser_fill_secret may type, each mapped to the hosts it may be typed on (exact or
+    /// *.example.com; an empty list means any allowed host). A secret not listed here is never typed.
+    /// </summary>
+    public Dictionary<string, List<string>> FillableSecrets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class SqlOptions

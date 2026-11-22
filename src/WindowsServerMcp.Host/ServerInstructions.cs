@@ -13,6 +13,12 @@ internal static class ServerInstructions
         are masked). For SQL Server, start with sql_connections_list; read with sql_query (SELECT only) and
         change data with sql_execute (approval, dry run with row counts, no BEGIN/COMMIT in the batch).
 
+        For web admin UIs that only work on this server (e.g. the STS admin), use the server browser:
+        browser_navigate, then browser_snapshot for element refs (e12). Reading needs no approval. To click or
+        type, call browser_session_start once with a purpose (the user approves it). Type passwords with
+        browser_fill_secret and a secret name (see browser_status / secrets_list), never with browser_type,
+        and never ask the user for the value. Call browser_close when you are done.
+
         Risk tiers: Read tools run immediately. Operate tools (start, stop, restart, recycle) run immediately
         and are audited. Write and Destructive tools (file and config edits, deletes, start-type changes) need
         the user's approval:

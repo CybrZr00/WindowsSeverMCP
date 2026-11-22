@@ -12,6 +12,7 @@ using WindowsServerMcp.Core.Network;
 using WindowsServerMcp.Core.Pairing;
 using WindowsServerMcp.Core.Policy;
 using WindowsServerMcp.Host;
+using WindowsServerMcp.Tools.Browser;
 using WindowsServerMcp.Tools.Iis;
 using WindowsServerMcp.Tools.Sql;
 using WindowsServerMcp.Tools.Windows;
@@ -44,6 +45,7 @@ builder.Services.AddRazorPages();
 builder.Services.AddWindowsTools();
 builder.Services.AddIisTools();
 builder.Services.AddSqlTools();
+builder.Services.AddBrowserTools();
 
 builder.Services
     .AddMcpServer(options =>
@@ -63,7 +65,8 @@ builder.Services
     .WithToolsFromAssembly(typeof(DeviceTools).Assembly, ToolJson.Options)
     .WithToolsFromAssembly(typeof(WindowsToolsRegistration).Assembly, ToolJson.Options)
     .WithToolsFromAssembly(typeof(IisToolsRegistration).Assembly, ToolJson.Options)
-    .WithToolsFromAssembly(typeof(SqlToolsRegistration).Assembly, ToolJson.Options);
+    .WithToolsFromAssembly(typeof(SqlToolsRegistration).Assembly, ToolJson.Options)
+    .WithToolsFromAssembly(typeof(BrowserToolsRegistration).Assembly, ToolJson.Options);
 
 var app = builder.Build();
 
@@ -83,6 +86,7 @@ if (networkOptions.KnownProxies.Count > 0)
 }
 
 app.UseMiddleware<IpAllowListMiddleware>();
+app.UseBrowserLoopGuard();
 app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
