@@ -29,7 +29,7 @@ public static partial class ToolGateway
 
             var toolName = context.Params?.Name ?? "(unknown)";
             var arguments = context.Params?.Arguments;
-            var tier = ToolPolicy.ResolveTier(toolName, context.MatchedPrimitive, options.Policy, arguments);
+            var tier = ToolPolicy.ResolveTier(toolName, context.MatchedPrimitive, options.Policy, arguments, services);
             var stopwatch = Stopwatch.StartNew();
             string? approvalId = null;
 

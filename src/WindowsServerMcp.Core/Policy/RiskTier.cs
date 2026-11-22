@@ -23,6 +23,22 @@ public sealed class RiskTierAttribute(RiskTier tier) : Attribute
     public RiskTier Tier { get; } = tier;
 }
 
+/// <summary>Works out a tool's tier from its arguments (e.g. the SQL a statement contains). Null means "cannot tell": Destructive.</summary>
+public interface IToolTierResolver
+{
+    RiskTier? Resolve(IReadOnlyDictionary<string, System.Text.Json.JsonElement> arguments);
+}
+
+/// <summary>
+/// Names an <see cref="IToolTierResolver"/> (resolved from DI) whose answer can raise, never lower,
+/// the declared tier. A resolver that throws or returns null makes the call Destructive.
+/// </summary>
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
+public sealed class DynamicTierAttribute(Type resolverType) : Attribute
+{
+    public Type ResolverType { get; } = resolverType;
+}
+
 /// <summary>
 /// Raises a tool's tier when a boolean argument is true, e.g. <c>fs_read</c> with
 /// <c>revealSecrets=true</c> becomes a Write-tier call that needs approval.

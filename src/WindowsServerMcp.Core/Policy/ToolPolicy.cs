@@ -26,9 +26,31 @@ public static class ToolPolicy
         string toolName,
         IMcpServerPrimitive? primitive,
         PolicyOptions options,
-        IEnumerable<KeyValuePair<string, System.Text.Json.JsonElement>>? arguments = null)
+        IEnumerable<KeyValuePair<string, System.Text.Json.JsonElement>>? arguments = null,
+        IServiceProvider? services = null)
     {
         var tier = BaseTier(toolName, primitive, options);
+
+        if (primitive?.Metadata.OfType<DynamicTierAttribute>().FirstOrDefault() is { } dynamic)
+        {
+            RiskTier? resolved;
+            try
+            {
+                var resolver = (services?.GetService(dynamic.ResolverType) as IToolTierResolver)
+                               ?? (IToolTierResolver)Activator.CreateInstance(dynamic.ResolverType)!;
+                resolved = resolver.Resolve(arguments?.ToDictionary(a => a.Key, a => a.Value) ?? new Dictionary<string, System.Text.Json.JsonElement>());
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                resolved = null;
+            }
+
+            var dynamicTier = resolved ?? RiskTier.Destructive;
+            if (dynamicTier > tier)
+            {
+                tier = dynamicTier;
+            }
+        }
 
         // Argument-driven escalation (e.g. revealSecrets=true) applies even on top of an override.
         if (primitive is not null && arguments is not null)

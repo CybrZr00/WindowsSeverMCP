@@ -13,6 +13,7 @@ using WindowsServerMcp.Core.Pairing;
 using WindowsServerMcp.Core.Policy;
 using WindowsServerMcp.Host;
 using WindowsServerMcp.Tools.Iis;
+using WindowsServerMcp.Tools.Sql;
 using WindowsServerMcp.Tools.Windows;
 
 if (CliCommands.TryRun(args, out var exitCode))
@@ -42,6 +43,7 @@ builder.Services.AddPairingRateLimits();
 builder.Services.AddRazorPages();
 builder.Services.AddWindowsTools();
 builder.Services.AddIisTools();
+builder.Services.AddSqlTools();
 
 builder.Services
     .AddMcpServer(options =>
@@ -60,7 +62,8 @@ builder.Services
     .WithRequestFilters(filters => filters.AddCallToolFilter(ToolGateway.Wrap))
     .WithToolsFromAssembly(typeof(DeviceTools).Assembly, ToolJson.Options)
     .WithToolsFromAssembly(typeof(WindowsToolsRegistration).Assembly, ToolJson.Options)
-    .WithToolsFromAssembly(typeof(IisToolsRegistration).Assembly, ToolJson.Options);
+    .WithToolsFromAssembly(typeof(IisToolsRegistration).Assembly, ToolJson.Options)
+    .WithToolsFromAssembly(typeof(SqlToolsRegistration).Assembly, ToolJson.Options);
 
 var app = builder.Build();
 

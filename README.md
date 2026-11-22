@@ -16,7 +16,7 @@ The full design and phase plan is in [docs/plan.md](docs/plan.md).
 | 2 | Services, event logs, CPU/memory/disks, `server_health` | **done** |
 | 3 | IIS sites, app pools, worker processes, W3C logs, ASP.NET Core stdout, config, certificates | **done** |
 | 4 | Approvals (fresh STS login with 2FA), file and config read/edit with diffs and backups | **done** |
-| 5 | SQL (ScriptDom-classified, approval-gated writes) | planned |
+| 5 | SQL Server: catalog, read-only queries, approval-gated writes (ScriptDom-classified, dry run with row counts), health | **done** |
 | 6 | Server-side browser (Playwright) | planned |
 | 7 | PowerShell, scheduled tasks, desktop automation (WindowsMCP parity) | planned |
 
@@ -54,8 +54,8 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   |---|---|---|
   | Read | `server_health`, `services_list`, `iis_logs_summary` | runs |
   | Operate | `service_restart`, `iis_app_pool_recycle` | runs, audited |
-  | Write | `config_set_json_value`, `fs_write`, `service_set_start_type`, `fs_read` with `revealSecrets` | needs approval |
-  | Destructive | `fs_delete`, and later `DROP` or arbitrary PowerShell | needs approval |
+  | Write | `config_set_json_value`, `fs_write`, `service_set_start_type`, `sql_execute` with INSERT/UPDATE…WHERE, `fs_read` with `revealSecrets` | needs approval |
+  | Destructive | `fs_delete`, `sql_execute` with DELETE/DROP/TRUNCATE/ALTER/dynamic SQL, and later arbitrary PowerShell | needs approval |
 
   A tool without a tier is treated as Destructive. `ServerMcp:Policy` adds a read-only kill switch,
   per-tool overrides and a disabled-tools list.
@@ -81,6 +81,23 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   Secrets are masked when files are read. Every change keeps the file's encoding, BOM and line
   endings, is written atomically, must still parse (JSON/XML), and is backed up under
   `App_Data\backups` first.
+- **SQL.** Every statement is parsed with Microsoft's T-SQL parser (ScriptDom) and classified,
+  including statements nested in IF/BEGIN/TRY blocks:
+  - **Read:** SELECT.
+  - **Write:** INSERT, UPDATE with a WHERE, CREATE, and EXEC of a named procedure.
+  - **Destructive:** DELETE, DROP, TRUNCATE, ALTER, GRANT, KILL, RESTORE, dynamic SQL, `xp_cmdshell`,
+    and UPDATE without a WHERE.
+  - **Rejected:** anything that doesn't parse. Anything unrecognised counts as Destructive.
+
+  `sql_query` only accepts Read SQL, and even that runs in a transaction that is always rolled back.
+  `sql_execute` works like this:
+  1. It dry-runs the batch in a transaction that is rolled back, so the approval shows the SQL and the
+     row counts.
+  2. After approval it runs again in a transaction and commits only if the row counts still match.
+     If you approved "14 rows" and it would now touch 1,400, nothing is committed.
+
+  BEGIN/COMMIT/ROLLBACK inside the batch are refused. Columns with secret-looking names are masked in
+  results.
 - **Self-protection.** The server will not stop W3SVC or WAS while hosted in IIS, or its own service
   when running as a Windows service. It will not stop or recycle its own app pool or site, or touch
   services in `ProtectedServices`.
@@ -88,7 +105,12 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   records the device, the user, the client IP, the tier, the outcome, the duration and a hash of the
   arguments. Secret-looking argument values are masked.
 
-## Tools (41)
+## Tools (49)
+
+- **SQL Server:**
+  - Catalog: `sql_connections_list`, `sql_databases_list`, `sql_schema`, `sql_describe_table`, `sql_object_definition`
+  - Query and change: `sql_query`, `sql_execute`
+  - Health: `sql_health`
 
 - **Health:** `server_health` (start here)
 - **Devices and approvals:** `devices_list`, `approval_wait`
@@ -180,6 +202,34 @@ Run the console host from an elevated terminal to try those tools.
    It prompts for the value. Then recycle the app pool.
 
 If the servers use a private CA, set `NODE_EXTRA_CA_CERTS` on the client so Claude Code trusts the certificate.
+
+### SQL Server connections
+
+Local SQL Server instances are found automatically, as read-only connections named `local` or
+`local-<instance>`. They use Windows authentication as the app pool account. To give that account
+access, run this in SSMS:
+
+```sql
+CREATE LOGIN [WEB01\svc-servermcp] FROM WINDOWS;
+GRANT VIEW SERVER STATE TO [WEB01\svc-servermcp];
+```
+
+Then map the login into each database it should read, and into msdb for backup and Agent job
+history (`db_datareader`).
+
+To allow writes, or to use a SQL login, configure the connection in `appsettings.Production.json`.
+Connection strings with passwords are refused in config. Store them as a secret instead:
+
+```json
+"Sql": { "Connections": {
+  "shop": { "ConnectionString": "Server=.;Database=Shop;Integrated Security=true;TrustServerCertificate=true", "AllowWrites": true },
+  "crm":  { "ConnectionStringSecret": "sql-crm", "WriteConnectionStringSecret": "sql-crm-writer", "AllowWrites": true }
+} }
+```
+
+```powershell
+.\WindowsServerMcp.Host.exe secrets set sql-crm
+```
 
 ## Pair a device
 

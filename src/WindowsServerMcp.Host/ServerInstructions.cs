@@ -10,7 +10,8 @@ internal static class ServerInstructions
         automatic services that are not running, low disk space, pending reboots, recent Error/Critical
         events and, where IIS is installed, stopped sites and app pools. Then drill down with the services_*,
         eventlog_* and iis_* tools. For configuration, use config_read, appsettings_effective and fs_* (secrets
-        are masked).
+        are masked). For SQL Server, start with sql_connections_list; read with sql_query (SELECT only) and
+        change data with sql_execute (approval, dry run with row counts, no BEGIN/COMMIT in the batch).
 
         Risk tiers: Read tools run immediately. Operate tools (start, stop, restart, recycle) run immediately
         and are audited. Write and Destructive tools (file and config edits, deletes, start-type changes) need

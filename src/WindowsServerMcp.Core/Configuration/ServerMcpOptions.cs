@@ -24,6 +24,47 @@ public sealed class ServerMcpOptions
     public ApprovalOptions Approvals { get; set; } = new();
 
     public FilesOptions Files { get; set; } = new();
+
+    public SqlOptions Sql { get; set; } = new();
+}
+
+public sealed class SqlOptions
+{
+    /// <summary>Named connections. Never put a password here: use integrated security, or a secret holding the whole connection string.</summary>
+    public Dictionary<string, SqlConnectionOptions> Connections { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Add a read-only "local" connection for each SQL Server instance installed on this machine (integrated security).</summary>
+    public bool DiscoverLocalInstances { get; set; } = true;
+
+    /// <summary>Rows returned per result set by sql_query.</summary>
+    public int MaxRows { get; set; } = 200;
+
+    public int QueryTimeoutSeconds { get; set; } = 30;
+
+    public int ExecuteTimeoutSeconds { get; set; } = 60;
+
+    /// <summary>Check every connection in server_health.</summary>
+    public bool IncludeInHealth { get; set; } = true;
+
+    /// <summary>A user database whose last full backup is older than this is reported.</summary>
+    public int BackupWarningDays { get; set; } = 7;
+}
+
+public sealed class SqlConnectionOptions
+{
+    /// <summary>A connection string without credentials, e.g. "Server=.;Integrated Security=true;TrustServerCertificate=true".</summary>
+    public string? ConnectionString { get; set; }
+
+    /// <summary>Name of a secret (secrets set &lt;name&gt;) holding the full read connection string; wins over ConnectionString.</summary>
+    public string? ConnectionStringSecret { get; set; }
+
+    /// <summary>Name of a secret holding a separate connection string for writes (e.g. a login with more rights).</summary>
+    public string? WriteConnectionStringSecret { get; set; }
+
+    /// <summary>Allow sql_execute on this connection (still approval-gated).</summary>
+    public bool AllowWrites { get; set; }
+
+    public string? Description { get; set; }
 }
 
 public sealed class ApprovalOptions

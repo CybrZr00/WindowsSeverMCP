@@ -3,6 +3,7 @@
     <Project Path="src/WindowsServerMcp.Core/WindowsServerMcp.Core.csproj" />
     <Project Path="src/WindowsServerMcp.Host/WindowsServerMcp.Host.csproj" />
     <Project Path="src/WindowsServerMcp.Tools.Iis/WindowsServerMcp.Tools.Iis.csproj" />
+    <Project Path="src/WindowsServerMcp.Tools.Sql/WindowsServerMcp.Tools.Sql.csproj" />
     <Project Path="src/WindowsServerMcp.Tools.Windows/WindowsServerMcp.Tools.Windows.csproj" />
   </Folder>
   <Folder Name="/tests/">
