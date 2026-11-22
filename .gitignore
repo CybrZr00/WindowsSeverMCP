@@ -361,3 +361,8 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Windows Server MCP
+/artifacts/
+**/App_Data/
+appsettings.Production.json
+

@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/WindowsServerMcp.Core/WindowsServerMcp.Core.csproj" />
+    <Project Path="src/WindowsServerMcp.Host/WindowsServerMcp.Host.csproj" />
+    <Project Path="src/WindowsServerMcp.Tools.Iis/WindowsServerMcp.Tools.Iis.csproj" />
+    <Project Path="src/WindowsServerMcp.Tools.Windows/WindowsServerMcp.Tools.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/WindowsServerMcp.IntegrationTests/WindowsServerMcp.IntegrationTests.csproj" />
+    <Project Path="tests/WindowsServerMcp.Tests/WindowsServerMcp.Tests.csproj" />
+  </Folder>
+</Solution>

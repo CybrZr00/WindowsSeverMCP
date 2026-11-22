@@ -1,0 +1,21 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>WindowsServerMcp.Tools.Iis</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\WindowsServerMcp.Core\WindowsServerMcp.Core.csproj" />
+    <!-- Certificates and event logs are shared with the Windows tool set. -->
+    <ProjectReference Include="..\WindowsServerMcp.Tools.Windows\WindowsServerMcp.Tools.Windows.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.Administration" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="WindowsServerMcp.Tests" />
+  </ItemGroup>
+
+</Project>

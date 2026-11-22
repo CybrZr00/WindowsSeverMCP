@@ -1,0 +1,200 @@
+# Windows Server MCP — project plan
+
+## Context
+
+You administer several Windows servers and want any agent (Claude Code or another MCP client) to reach them through one remote MCP server on each box. It would be hosted in IIS and secured by:
+
+- **device-flow pairing** against your STS (`https://login.digital-jeeves.co.uk`, IdentityServer4: it supports `device_code`, `authorization_code`+PKCE, `refresh_token`, introspection and revocation; it has no dynamic client registration and no CIBA);
+- an **IP allow list** (loopback and the local network by default);
+- a **2FA approval step** for write and destructive actions.
+
+The daily use is "is everything running, do the logs show problems?". It is followed by reading config, sometimes editing appsettings, SQL work, and a server-side browser for localhost-only admin UIs (STS admin at `$STS_ADMIN` = `https://idadmin.digital-jeeves.co.uk`). The long-term goal is parity with WindowsMCP-style desktop control.
+
+**Decisions taken:**
+- **Pairing:** an MCP-issued per-device key (a static `Authorization: Bearer` header).
+- **2FA:** an MCP approval page with a forced fresh STS login.
+- **Privileges:** a single app whose app pool runs as a dedicated local admin account, with privileged code behind interfaces.
+- **Approval tiers:** approval for Write and Destructive tiers; Operate (restart/recycle) is audited only.
+
+**Current repo state:** an empty `net10.0` class library, `WindowsSeverMCP/WindowsSeverMCP.csproj`, inside `WindowsSeverMCP.slnx`. SDK 10.0.404 is installed. I'll replace it with the layout below and fix the "Sever" typo in project names. The repo folder stays as is.
+
+## Architecture
+
+```
+Agent (Claude Code etc.) --HTTPS + Bearer smcp_…--> IIS site :8443 (in-process ANCM)
+                                                    └─ WindowsServerMcp.Host (ASP.NET Core, net10.0)
+   pipeline:  IP allow list → DeviceKey auth → MCP (stateless) → CallToolFilter[audit → policy/approval] → tool
+   side endpoints: /pair (device flow), /approve/{id} + /devices (OIDC cookie login), /healthz (loopback)
+   storage: App_Data/servermcp.db (SQLite: devices, pairings, approvals, audit) + Windows Event Log source
+```
+
+- **MCP SDK:** `ModelContextProtocol.AspNetCore` v2.x with `HttpServerSessionMode.Stateless`. This makes it safe across app-pool recycles and needs no sticky sessions. It means no server→client elicitation, which is fine because approvals are out of band. Tools are declared with `[McpServerToolType]`/`[McpServerTool]` and the SDK annotations (`ReadOnly`, `Destructive`, `Idempotent`), so clients can auto-allow read-only tools.
+- **Same binary, two hosts:** IIS (the default), or a Windows Service via `UseWindowsService()` + Kestrel. That second mode is break-glass for when IIS is the thing that's broken.
+- **Interfaces for privileged work:** `IServiceManager`, `IIisManager`, `IEventLogReader`, `IFileGateway`, `ISqlGateway`, `IBrowserHost`, `ISecretStore`. These let the work move to a broker service later (needed anyway for desktop automation, see Phase 7) without changing the tools.
+
+### Solution layout
+
+```
+WindowsServerMcp.slnx
+src/WindowsServerMcp.Host/          Program.cs, web.config, Pages/ (Pair, Approve, Devices), auth handlers, endpoints
+src/WindowsServerMcp.Core/          options, policy + RiskTier, approvals, audit, IP allow list, secrets, redaction, SQLite store (EF Core Sqlite)
+src/WindowsServerMcp.Tools.Windows/ system, services, event log, processes, certificates, files/config, server_health
+src/WindowsServerMcp.Tools.Iis/     Microsoft.Web.Administration 11.1.0, W3C log parser
+src/WindowsServerMcp.Tools.Sql/     Microsoft.Data.SqlClient + Microsoft.SqlServer.TransactSql.ScriptDom
+src/WindowsServerMcp.Tools.Browser/ Microsoft.Playwright
+tests/WindowsServerMcp.Tests/       xUnit unit tests
+tests/WindowsServerMcp.IntegrationTests/  WebApplicationFactory + ModelContextProtocol client
+deploy/Install-WindowsServerMcp.ps1, Update-WindowsServerMcp.ps1, appsettings.Production.sample.json
+```
+
+## Security design
+
+**IP allow list** is the first middleware, and it applies to every endpoint, `/pair` and `/approve` included.
+- **Defaults:** `127.0.0.0/8` and `::1`, plus the subnets of the server's own NICs, but only where those subnets are private (RFC1918, ULA, link-local).
+  - A public NIC subnet on a VPS is never auto-allowed, because it can include other tenants.
+- **Extra ranges:** additional CIDRs come from config, for example your home or VPN range.
+- **Startup log:** the effective list is logged at startup.
+- **Forwarded headers:** `X-Forwarded-For` is honoured only from configured `KnownProxies` (none by default).
+- **Firewall:** the install script also sets the Windows Firewall rule's `RemoteAddress` to the same list (defence in depth).
+
+**Pairing (device flow, MCP-issued key):**
+1. You open `https://<server>:8443/pair` from the client machine (there is also `POST /pair/start` for scripting) and enter a device name.
+2. The MCP, as STS client `windows-server-mcp`, calls `/connect/deviceauthorization` with scopes `openid profile roles offline_access`. It shows the `user_code` and `verification_uri_complete`.
+3. You approve at the STS with your login and 2FA. The MCP polls `/connect/token` and validates the id_token: JWKS signature, `iss`, `aud`. It then requires the role `ServerMcpAdmin`.
+4. The MCP generates the key `smcp_<32 random bytes base64url>`. It stores a SHA-256 hash and a prefix, and keeps the refresh token encrypted with ASP.NET Data Protection (keys under App_Data, DPAPI-protected).
+5. The key is shown **once**, together with ready-to-paste config:
+   - `claude mcp add --transport http <server> https://<server>:8443/mcp --header "Authorization: Bearer smcp_…"`
+   - a JSON snippet for other clients.
+- **Device record:** name, owner sub and name, created, expiry (90 days, sliding, configurable), last used, last IP, revoked.
+- **Revalidation:** a daily background job runs the refresh_token grant. `invalid_grant` (the user was disabled or the grant revoked) suspends the device.
+- **`DeviceKeyAuthenticationHandler`** compares the key hash in constant time.
+- **No OAuth discovery:** the server does **not** publish `/.well-known/oauth-protected-resource` and returns a plain 401. Claude Code ignores configured headers when it sees OAuth discovery.
+
+**Risk tiers and policy:**
+- **Tiers:** Read, Operate, Write, Destructive.
+- **How a tool gets its tier:** each tool declares `[RiskTier]`. SQL and file tools compute their tier from the actual statement or path.
+- **Config:** a default approval requirement per tier, per-tool overrides, and a server-wide `ReadOnlyMode` kill switch.
+- **Self-protection:** the server refuses to stop or recycle its own app pool or site (`APP_POOL_ID` env var set by ANCM). File tools deny the MCP's own install dir and App_Data, so the agent cannot edit its own policy.
+
+**Approvals (2FA):**
+1. A `CallToolFilter` freezes the action: tool name, canonical args, device id and preview, all hashed.
+2. It stores the action as Pending for 5 minutes and returns a normal result: "approval required, open `https://<server>:8443/approve/K7Q2`, then call `approval_wait(id)`".
+3. The approval page uses OIDC auth-code+PKCE cookie login with `prompt=login` and `max_age=0`, so the STS forces a fresh login and your 2FA runs. It requires `sub` to be the device owner and `auth_time` to be no more than 2 minutes old. It also requires `amr` to include mfa, once Phase 4 confirms the STS emits it.
+4. The page renders the frozen preview itself, HTML-encoded: SQL text with the rolled-back row count, the file diff, the service name. Approve and Deny are antiforgery-protected POSTs.
+5. `approval_wait(id)` long-polls for up to about 50 seconds; the agent re-calls it if needed. On approval the server **replays the frozen action**, single use, so its args cannot change after you approve. Denied or expired requests return an error.
+- **Agents cannot approve their own actions:** the server-side browser blocks the MCP's own `/approve`, `/pair`, `/devices` and `/signin-oidc` on every host alias. Requiring mfa means a password alone cannot approve.
+
+**Secrets:**
+- **`ISecretStore`** has two providers:
+  - environment variables, for `STS_USER`, `STS_PASSWORD` and `STS_ADMIN`;
+  - a DPAPI machine-scope JSON file, managed with `WindowsServerMcp.Host.exe secrets set <name>`.
+- **Agent access:** the agent sees secret names only (`secrets_list`). Every tool output is scrubbed of known secret values.
+- **Config files the agent reads:** values whose keys match `password|secret|key|token|connectionstring` are redacted, as is `Password=` inside connection strings.
+
+**Audit:**
+- **Coverage:** every tool call — device, user, IP, tool, args hash, redacted args, tier, approval id, outcome and duration.
+- **Where it goes:** SQLite and a Windows Event Log source `WindowsServerMcp`, plus Serilog rolling files.
+
+## Delivery phases (each phase ends usable and tested)
+
+**Phase 0 — Foundation**
+- Restructure the solution and create the Host project (`Microsoft.NET.Sdk.Web`).
+- Map the MCP endpoint at `/mcp` (stateless), add the IP allow list, Serilog, options validation, `/healthz` (loopback) and a `server_info` tool.
+- Add an interim loopback-only dev key, removed in Phase 1.
+- **web.config:** in-process ANCM, and `urlCompression doDynamicCompression="false"` so streamed responses aren't buffered.
+- **`Install-WindowsServerMcp.ps1`:**
+  - checks for the .NET 10 Hosting Bundle;
+  - creates the `svc-servermcp` local account in Administrators;
+  - creates an app pool with No Managed Code, `LoadUserProfile`, `AlwaysRunning`, idle timeout 0 and preload;
+  - creates the site with an HTTPS binding on 8443 from a cert thumbprint;
+  - locks App_Data down with ACLs, registers the Event Log source and adds the firewall rule.
+- Windows Service mode.
+
+**Phase 1 — Pairing and auth**
+- Device-flow pairing pages and API, the SQLite store, `DeviceKeyAuthenticationHandler` and the revalidation job.
+- A `/devices` page (OIDC login) to list and revoke devices, plus the `devices_list` tool.
+
+**Phase 2 — Services, event logs, system health** (first priority)
+- **System:** `system_resources` (CPU, memory, disks, uptime, pending reboot) and `processes_top`.
+- **Services:** `services_list` (filter by name, status and start type) and `service_get`. `service_get` covers start type including delayed and trigger start, account, binary path, PID, dependencies, recovery, and recent SCM events 7031/7034/7036.
+- **Service control:** `service_start`, `service_stop` and `service_restart` are Operate tier. `service_set_start_type` is Write tier.
+- **Event logs:** `eventlog_query` (log, level, since, provider, event ids, text, max) through `EventLogReader` with XPath. `eventlog_summary` groups errors by provider and event id, with count, first and last occurrence, and a sample message.
+- **`server_health`:** one call that answers the daily question. It reports:
+  - auto-start services that are not running, with an ignore list for trigger-start services;
+  - disks below a threshold, a pending reboot, and Error/Critical counts for the last 24 hours;
+  - later phases plug in IIS, certificate and SQL checks.
+- **Packages:** `System.ServiceProcess.ServiceController`, `System.Management` (WMI `Win32_Service`), `System.Diagnostics.EventLog`.
+
+**Phase 3 — IIS**
+- **Read:** `iis_sites_list` and `iis_site_get` (bindings, cert expiry, apps and vdirs, app pool, log dir, state). `iis_app_pools_list` (state, identity, CLR, recycling, rapid-fail, worker PIDs) and `iis_worker_processes` (including executing requests).
+- **Control:** `iis_site_start`/`iis_site_stop` and `iis_app_pool_start`/`stop`/`recycle` are Operate tier, with the self-protection guard.
+- **Logs:** `iis_logs_query` and `iis_logs_summary` for a site's W3C logs: status distribution, top 5xx paths and slow requests. `iis_aspnetcore_stdout_logs`.
+- **Config and certificates:** `iis_config_get` (read only) and `certificates_list` (LocalMachine stores, expiring within N days).
+- `server_health` gains stopped sites and pools, 5xx spikes and expiring binding certs.
+
+**Phase 4 — Policy engine, approvals, files and config**
+- The `RiskTier` policy, the approval filter, the `/approve` pages and `approval_wait`.
+- **Files:** configured allowed roots. `fs_list`, `fs_read` (paged, size cap, refuses binaries), `fs_tail` (opened with `FileShare.ReadWrite` so live logs can be read) and `fs_search`.
+- **Config reading:** `config_read` for JSON and XML, with redaction. `appsettings_effective` merges appsettings.json with the `.{Environment}` file named by the site's web.config.
+- **Writes (Write tier):** `config_set_json_value` (JSON pointer), `fs_replace_text` (diff preview) and `fs_write`. All three keep encoding, BOM and line endings, write atomically, re-parse JSON before committing, and make a timestamped backup under App_Data/backups.
+- **Restore and delete:** `backups_list` and `backup_restore` are Write tier; `fs_delete` is Destructive.
+- Confirm that the STS emits `amr` after 2FA, and enforce it.
+
+**Phase 5 — SQL**
+- **Connections:** named connections in config, each with a read secret and an optional write secret. Use a db_datareader login for reads where possible.
+- **Read tools:** `sql_connections_list`, `sql_databases_list` (state, size, recovery, last backup), `sql_schema`, `sql_describe_table` and `sql_object_definition`.
+- **`sql_query`:** must classify as SELECT-only. It runs on the read connection with a row cap of 200 and a 30-second timeout.
+- **`sql_execute`:** ScriptDom classifies the statement:
+  - **Write:** INSERT, UPDATE or MERGE with a WHERE clause, and EXEC.
+  - **Destructive:** DELETE, DROP, TRUNCATE, ALTER, and UPDATE or DELETE without a WHERE clause.
+  - **Rejected:** any statement that fails to parse.
+- **Preview and run:** for DML, the preview runs inside a transaction and rolls back to capture the row counts. After approval it runs with `XACT_ABORT ON` and commits.
+- **`sql_health`:** database states, failed Agent jobs in the last 24 hours, blocking sessions, long-running queries and the age of the last backup. It feeds `server_health`.
+
+**Phase 6 — Server-side browser**
+- **Engine:** Playwright, preferring the installed Edge (`Channel="msedge"`), otherwise Chromium in a shared `PLAYWRIGHT_BROWSERS_PATH` set up by the installer. Headless, one context per device, closed after 10 idle minutes, downloads off.
+- **URL allow list:** loopback and the configured hosts (default: the two digital-jeeves STS hosts). The MCP's own sensitive paths are always blocked.
+- **Tools:** `browser_navigate`, `browser_snapshot` (ARIA snapshot with element refs), `browser_click`, `browser_type`, `browser_select`, `browser_press_key`, `browser_wait_for`, `browser_get_text`, `browser_screenshot` (image content), `browser_back` and `browser_close`.
+- **`browser_fill_secret(ref, secretName)`** types a secret without ever returning it.
+- Page content is marked untrusted in tool descriptions and results.
+
+**Phase 7 — Toward WindowsMCP parity**
+- **PowerShell:** `powershell_run_readonly` parses the script AST and allows only `Get-*`/`Test-*` and pipeline cmdlets (Read tier). `powershell_run` is Destructive and approval-gated.
+- **Other tools:** scheduled tasks, firewall rules, Windows Update status, installed software, network connections, and ping / port test.
+- **Desktop UI automation:** IIS runs in session 0 and cannot see desktops. This needs a per-user desktop agent started at logon (FlaUI / UI Automation, screenshots, window control) that talks to the MCP over an ACL'd named pipe. It is the natural point to introduce the broker split.
+
+## Your setup outside the repo (STS admin)
+
+- **Create the client `windows-server-mcp`:**
+  - grants `device_code` and `authorization_code` with PKCE required;
+  - a client secret;
+  - scopes `openid profile roles offline_access`, with offline access allowed;
+  - `AlwaysIncludeUserClaimsInIdToken`, so `role` is in the id_token;
+  - a redirect URI `https://<server>:8443/signin-oidc` for each server, plus post-logout URIs;
+  - a device code lifetime of 300 seconds.
+- **Role:** create `ServerMcpAdmin` and assign it to your user. Make sure your account has 2FA enabled.
+- **`STS_USER`:** ideally a separate account **without** `ServerMcpAdmin`. If it has 2FA, the browser login will stop at the 2FA prompt and need your code.
+- **Client trust:** if the servers use a private CA cert, set `NODE_EXTRA_CA_CERTS` on the client so Claude Code trusts it.
+
+## Verification
+
+- **Unit tests:**
+  - CIDR matching and the private-subnet auto-detection;
+  - key generation, hashing and validation;
+  - a table-driven ScriptDom classifier;
+  - redaction, and tier resolution with overrides;
+  - approval hash binding: changed args invalidate an approval, and a replay is single use;
+  - JSON edits that preserve formatting.
+- **Integration tests:** `WebApplicationFactory<Program>` with the MCP C# client over HTTP. They cover:
+  - tools listed;
+  - no key → 401; a blocked IP → 403;
+  - Read tools run directly;
+  - a Write tool returns approval-required, a test-hook approval then lets `approval_wait` execute once, and a second call is rejected.
+- **Local IIS on this Windows 11 box:**
+  1. Enable IIS and the Hosting Bundle, then run the install script.
+  2. Pair through the real STS device flow and `claude mcp add` it.
+  3. Ask "is everything running, do the logs show problems?" and check what `server_health` returns.
+  4. Stop a test service and recycle a test app pool.
+  5. Edit a test appsettings file through the approval page, then restore its backup.
+  6. Against SQL Express, check that a SELECT runs freely, an UPDATE goes to the approval page with a preview, and a DELETE without WHERE is classed Destructive.
+- **On the real server (Phase 6 acceptance):** "log into `$STS_ADMIN` with `STS_USER`/`STS_PASSWORD` and list the STS clients." It only works there. Also confirm the browser cannot load `/approve/*`.

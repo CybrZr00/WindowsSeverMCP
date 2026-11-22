@@ -1,0 +1,96 @@
+using WindowsServerMcp.Core.Policy;
+
+namespace WindowsServerMcp.Core.Configuration;
+
+/// <summary>Root options, bound from the <c>ServerMcp</c> configuration section.</summary>
+public sealed class ServerMcpOptions
+{
+    public const string SectionName = "ServerMcp";
+
+    public NetworkOptions Network { get; set; } = new();
+
+    public AuthOptions Auth { get; set; } = new();
+
+    public StorageOptions Storage { get; set; } = new();
+
+    public PolicyOptions Policy { get; set; } = new();
+
+    public HealthOptions Health { get; set; } = new();
+}
+
+public sealed class NetworkOptions
+{
+    /// <summary>Allow 127.0.0.0/8 and ::1.</summary>
+    public bool AllowLoopback { get; set; } = true;
+
+    /// <summary>
+    /// Allow the subnets of this machine's own network interfaces, but only where the
+    /// subnet is private (RFC1918, IPv6 ULA, link-local). Public NIC subnets are never
+    /// auto-allowed: on a hosted VPS they can include other tenants.
+    /// </summary>
+    public bool AllowPrivateLocalSubnets { get; set; } = true;
+
+    /// <summary>Extra CIDR ranges or single addresses, e.g. a home or VPN range.</summary>
+    public List<string> AllowedRanges { get; set; } = [];
+
+    /// <summary>
+    /// Reverse proxies whose X-Forwarded-For header is trusted. Empty by default, which
+    /// means the TCP peer address is always the address that gets checked.
+    /// </summary>
+    public List<string> KnownProxies { get; set; } = [];
+}
+
+public sealed class AuthOptions
+{
+    /// <summary>
+    /// Interim development keys (SHA-256 hex of the key). They are accepted only from
+    /// loopback, and are replaced by paired device keys. Generate one with
+    /// <c>WindowsServerMcp.Host.exe devkey new</c>.
+    /// </summary>
+    public List<string> DevKeyHashes { get; set; } = [];
+
+    /// <summary>STS role required to pair a device or approve an action.</summary>
+    public string RequiredRole { get; set; } = "ServerMcpAdmin";
+}
+
+public sealed class StorageOptions
+{
+    /// <summary>Data directory (logs, database, backups). Relative paths resolve against the content root.</summary>
+    public string DataDirectory { get; set; } = "App_Data";
+}
+
+public sealed class PolicyOptions
+{
+    /// <summary>Kill switch: when true, only <see cref="RiskTier.Read"/> tools may run.</summary>
+    public bool ReadOnlyMode { get; set; }
+
+    /// <summary>Tiers that need an out-of-band approval before they run.</summary>
+    public List<RiskTier> ApprovalRequiredTiers { get; set; } = [];
+
+    /// <summary>Tool names that are switched off on this server.</summary>
+    public List<string> DisabledTools { get; set; } = [];
+
+    /// <summary>Per-tool tier overrides, e.g. <c>"service_restart": "Write"</c> to require approval for restarts.</summary>
+    public Dictionary<string, RiskTier> TierOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Services the Operate-tier tools refuse to stop or restart (case-insensitive service names).
+    /// The MCP's own app pool and the IIS service are always protected regardless of this list.
+    /// </summary>
+    public List<string> ProtectedServices { get; set; } = [];
+}
+
+public sealed class HealthOptions
+{
+    /// <summary>Disks below this free percentage are reported.</summary>
+    public double DiskFreePercentWarning { get; set; } = 10;
+
+    /// <summary>How far back server_health looks in the event logs.</summary>
+    public int EventLogLookbackHours { get; set; } = 24;
+
+    /// <summary>Automatic services that are expected to be stopped (e.g. trigger-start services that stop when idle).</summary>
+    public List<string> IgnoredStoppedServices { get; set; } = [];
+
+    /// <summary>Certificates expiring within this many days are reported.</summary>
+    public int CertificateExpiryWarningDays { get; set; } = 30;
+}
