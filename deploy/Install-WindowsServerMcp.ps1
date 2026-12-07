@@ -469,17 +469,41 @@ $exe = Join-Path $InstallPath 'WindowsServerMcp.Host.exe'
 $secretNames = & { $ErrorActionPreference = 'Continue'; & $exe secrets list 2>&1 } | ForEach-Object { "$_".Trim() }
 $hasStsSecret = @($secretNames) -contains 'sts-client-secret'
 
+# Name the STS and client from the installed settings, so the steps say where to go. Display only, so a
+# regex is enough (the files may hold comments, which ConvertFrom-Json in PowerShell 5.1 rejects).
+function Get-InstalledSetting([string] $Name) {
+    $value = $null
+    foreach ($file in (Join-Path $InstallPath 'appsettings.json'), $productionSettings) {
+        if (Test-Path $file) {
+            $match = [regex]::Match((Get-Content $file -Raw), '"' + $Name + '"\s*:\s*"([^"]+)"')
+            if ($match.Success) { $value = $match.Groups[1].Value }
+        }
+    }
+    $value
+}
+$stsAuthority = Get-InstalledSetting 'Authority'
+$stsClientId = Get-InstalledSetting 'ClientId'
+if (-not $stsClientId) { $stsClientId = 'windows-server-mcp' }
+$stsWhere = if ($stsAuthority) { "the STS that signs you in ($stsAuthority)" } else { 'your STS' }
+$subnets = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object { $_.IPAddress -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' } |
+    ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" })
+$subnetText = if ($subnets.Count -gt 0) { $subnets -join ', ' } else { 'none found' }
+
 Write-Host ''
 Write-Host 'Next steps:' -ForegroundColor Green
 $step = 0
+Write-Host "  $((++$step)). In the admin site of $stsWhere, not on this server:"
+Write-Host "     open the client '$stsClientId' and add this redirect URI:"
+Write-Host "       https://${browseHost}:$Port/signin-oidc"
 if (-not $hasStsSecret) {
-    Write-Host "  $((++$step)). Store the STS client secret. This prompts for it, so it never goes on a command line:"
+    Write-Host "  $((++$step)). Store that client's secret on this server. In an elevated PowerShell here, run the line below;"
+    Write-Host "     it prompts for the value, so the secret never goes on a command line:"
     Write-Host "       & '$exe' secrets set sts-client-secret"
     Write-Host "     Then recycle the app pool: (Get-IISAppPool '$SiteName').Recycle()"
 }
-Write-Host "  $((++$step)). In the STS admin, make sure the windows-server-mcp client has this redirect URI:"
-Write-Host "       https://${browseHost}:$Port/signin-oidc"
-Write-Host "  $((++$step)). Check which client networks may connect: ServerMcp:Network in $productionSettings"
-Write-Host "     (by default this server's own private subnets)."
+Write-Host "  $((++$step)). Your PC must connect from one of this server's private subnets ($subnetText)."
+Write-Host "     If it doesn't, add its range to ServerMcp:Network:AllowedRanges in $productionSettings"
+Write-Host "     (this MCP's own settings file, not a website's)."
 Write-Host "  $((++$step)). From your PC, open https://${browseHost}:$Port/pair to pair it."
 if ($agentNote) { Write-Host "  $agentNote" }
