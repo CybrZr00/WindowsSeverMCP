@@ -8,6 +8,7 @@ using ModelContextProtocol.Server;
 using WindowsServerMcp.Core.Audit;
 using WindowsServerMcp.Core.Configuration;
 using WindowsServerMcp.Core.Policy;
+using WindowsServerMcp.Core.Secrets;
 using WindowsServerMcp.Core.Security;
 using WindowsServerMcp.Core.Storage;
 
@@ -23,9 +24,15 @@ public sealed class ApprovalService(
     ApprovalStore store,
     IHttpContextAccessor http,
     IOptionsMonitor<ServerMcpOptions> options,
+    KnownSecretScrubber scrubber,
     TimeProvider time) : IApprovalGate
 {
     private const string CodeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+    /// <summary>The approval page shows the summary and details in full; anything longer is refused, never cut.</summary>
+    internal const int MaxSummaryChars = 4000;
+
+    internal const int MaxDetailsChars = 60_000;
 
     public async ValueTask<ApprovalDecision> AuthorizeAsync(
         RequestContext<CallToolRequestParams> context,
@@ -86,12 +93,32 @@ public sealed class ApprovalService(
                 return ApprovalDecision.Stop(dryRun, AuditOutcome.Failed, null, "preview failed");
             }
 
-            preview = actions.CapturedPreview ?? GenericPreview(tool, arguments);
+            if (actions.CapturedPreview is null)
+            {
+                // A preview-capable tool must capture a preview before changing anything. If it returned
+                // without one, it has no dry run for these arguments: never turn that into an approval.
+                return ApprovalDecision.Stop(
+                    ToolGateway.ErrorResult($"{tool} could not prepare a preview for these arguments, so no approval was requested and nothing was changed."),
+                    AuditOutcome.Failed, null, "no preview captured");
+            }
+
+            preview = actions.CapturedPreview;
         }
         else
         {
             // Never run a tool that cannot dry-run before it is approved.
             preview = GenericPreview(tool, arguments);
+        }
+
+        var summary = preview.Verbatim ? scrubber.ScrubValues(preview.Summary) : SecretRedactor.RedactText(preview.Summary);
+        var details = preview.Details is null ? null : preview.Verbatim ? scrubber.ScrubValues(preview.Details) : SecretRedactor.RedactText(preview.Details);
+        if (summary.Length > MaxSummaryChars || details?.Length > MaxDetailsChars)
+        {
+            // The argument hash covers everything, so the approver must be able to see everything.
+            return ApprovalDecision.Stop(
+                ToolGateway.ErrorResult($"This change is too large to show in full on the approval page ({details?.Length ?? summary.Length:N0} characters; " +
+                                        $"the limit is {MaxDetailsChars:N0}). Nothing was changed. Split it into smaller changes."),
+                AuditOutcome.Blocked, null, "preview too large");
         }
 
         var approvals = options.CurrentValue.Approvals;
@@ -108,8 +135,8 @@ public sealed class ApprovalService(
             ArgumentsHash: hash,
             ArgumentsSummary: ToolArguments.Summarize(arguments),
             Title: Truncate(preview.Title, 300),
-            Summary: Truncate(SecretRedactor.RedactText(preview.Summary), 2000),
-            Details: preview.Details is null ? null : Truncate(SecretRedactor.RedactText(preview.Details), 60_000),
+            Summary: summary,
+            Details: details,
             Precondition: preview.Precondition,
             CreatedUtc: now,
             ExpiresUtc: now.AddMinutes(Math.Clamp(approvals.PendingMinutes, 1, 120)),
@@ -134,6 +161,11 @@ public sealed class ApprovalService(
 
     public string ApprovalUrl(string id)
     {
+        if (options.CurrentValue.Approvals.PublicBaseUrl is { Length: > 0 } configured)
+        {
+            return $"{configured.TrimEnd('/')}/approve/{id}";
+        }
+
         var request = http.HttpContext?.Request;
         return request is null ? $"/approve/{id}" : $"{request.Scheme}://{request.Host}{request.PathBase}/approve/{id}";
     }
@@ -155,8 +187,9 @@ public sealed class ApprovalService(
         return new CallToolResult { IsError = false, Content = [new TextContentBlock { Text = text }] };
     }
 
+    /// <summary>For tools without a dry run: every argument, in full (secret-looking values masked), since the approval covers all of them.</summary>
     private static ActionPreview GenericPreview(string tool, IEnumerable<KeyValuePair<string, System.Text.Json.JsonElement>>? arguments) =>
-        new($"Run {tool}", ToolArguments.Summarize(arguments) is { Length: > 0 } summary ? summary : "(no arguments)");
+        new($"Run {tool}", "Run with the arguments below.", ToolArguments.Describe(arguments) is { Length: > 0 } listing ? listing : "(no arguments)");
 
     private static string Base64UrlId() => System.Buffers.Text.Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(18));
 

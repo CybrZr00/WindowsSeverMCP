@@ -134,6 +134,30 @@ public sealed class ServiceGuardTests
         Assert.Throws<McpException>(() => guard.EnsureMayStop("HTTP", ["WAS", "W3SVC"])); // via dependents
     }
 
+    [Theory]
+    [InlineData("manual", ServiceStartChoice.Manual)]
+    [InlineData(" Demand ", ServiceStartChoice.Manual)]
+    [InlineData("on-demand", ServiceStartChoice.Manual)]
+    [InlineData("DISABLED", ServiceStartChoice.Disabled)]
+    [InlineData("auto", ServiceStartChoice.Automatic)]
+    [InlineData("delayed-auto", ServiceStartChoice.AutomaticDelayed)]
+    [InlineData("automatic-delayed", ServiceStartChoice.AutomaticDelayed)]
+    public void Start_types_are_normalised_before_the_guard_sees_them(string input, ServiceStartChoice expected)
+    {
+        var choice = ServiceStartTypes.Parse(input);
+
+        Assert.Equal(expected, choice);
+        Assert.Equal(expected is ServiceStartChoice.Manual or ServiceStartChoice.Disabled, ServiceStartTypes.StopsAutoStart(choice));
+    }
+
+    [Theory]
+    [InlineData("boot")]
+    [InlineData("system")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void Driver_and_unknown_start_types_are_refused(string? input) =>
+        Assert.Throws<McpException>(() => ServiceStartTypes.Parse(input));
+
     [Fact]
     public void As_a_windows_service_its_own_service_is_protected() =>
         Assert.Throws<McpException>(() => Guard(HostingMode.WindowsService, "WindowsServerMcp", "None").EnsureMayStop("windowsservermcp", []));

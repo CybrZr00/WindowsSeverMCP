@@ -63,6 +63,13 @@ public static partial class ToolGateway
                 }
             }
 
+            if (context.MatchedPrimitive is null)
+            {
+                // An unknown name would otherwise resolve to Destructive and open an approval request for nothing.
+                await AuditAsync(AuditOutcome.Blocked, "unknown tool");
+                return ErrorResult($"There is no tool named '{(toolName.Length > 100 ? toolName[..100] + "…" : toolName)}'.");
+            }
+
             var decision = ToolPolicy.Evaluate(toolName, tier, options.Policy);
             if (decision.Verdict == PolicyVerdict.Block)
             {
@@ -113,6 +120,12 @@ public static partial class ToolGateway
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 await AuditAsync(AuditOutcome.Failed, "cancelled");
+                if (approvalId is not null)
+                {
+                    // The approval is used up; say so rather than leaving it looking as if it ran.
+                    gate?.RecordOutcome(approvalId, ErrorResult("Cancelled by the client before it finished; it may have partly run."));
+                }
+
                 throw;
             }
             catch (Exception ex)

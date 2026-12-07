@@ -200,16 +200,22 @@ public sealed class WindowsServiceManager(EventLogService events)
         return Result(controller, previous, runningDependents, message);
     }
 
-    public ServiceControlResult SetStartType(string nameOrDisplayName, string startType)
+    /// <summary>The service's start type as shown to people (with delayed/trigger flags) and as a settable choice (null for drivers).</summary>
+    public (string Label, ServiceStartChoice? Choice) CurrentStartType(string serviceName)
+    {
+        var row = ListRowFor(serviceName) ?? throw new McpException($"Service '{serviceName}' was not found in WMI.");
+        return (row.StartType, ServiceStartTypes.FromWmi(row.StartMode, row.Delayed));
+    }
+
+    public ServiceControlResult SetStartType(string nameOrDisplayName, ServiceStartChoice startType)
     {
         using var controller = Open(nameOrDisplayName);
-        var scValue = startType.Trim().ToLowerInvariant() switch
+        var scValue = startType switch
         {
-            "automatic" or "auto" => "auto",
-            "automatic-delayed" or "delayed" or "delayed-auto" => "delayed-auto",
-            "manual" or "demand" => "demand",
-            "disabled" => "disabled",
-            var other => throw new McpException($"Unknown start type '{other}'. Use automatic, automatic-delayed, manual or disabled."),
+            ServiceStartChoice.Automatic => "auto",
+            ServiceStartChoice.AutomaticDelayed => "delayed-auto",
+            ServiceStartChoice.Manual => "demand",
+            _ => "disabled",
         };
 
         var before = ListRowFor(controller.ServiceName)?.StartType ?? controller.StartType.ToString();

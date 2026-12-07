@@ -64,6 +64,26 @@ public sealed class ToolCatalogTests
             $"{toolName} is marked [ApprovalPreview] but can never require approval.");
     }
 
+    [Theory]
+    [MemberData(nameof(AllTools))]
+    public void Tier_modifiers_point_at_real_arguments_and_resolvers(string toolName)
+    {
+        var (method, _) = Find(toolName);
+
+        // A misspelt argument would silently drop the approval the escalation exists for.
+        foreach (var escalation in method.GetCustomAttributes<EscalateTierAttribute>())
+        {
+            var parameter = method.GetParameters().SingleOrDefault(p => p.Name == escalation.Argument);
+            Assert.True(parameter is not null, $"{toolName}: [EscalateTier(\"{escalation.Argument}\")] names no parameter.");
+            Assert.True(parameter!.ParameterType == typeof(bool), $"{toolName}: [EscalateTier(\"{escalation.Argument}\")] must name a bool parameter.");
+        }
+
+        if (method.GetCustomAttribute<DynamicTierAttribute>() is { } dynamic)
+        {
+            Assert.True(typeof(IToolTierResolver).IsAssignableFrom(dynamic.ResolverType), $"{toolName}: {dynamic.ResolverType.Name} must implement IToolTierResolver.");
+        }
+    }
+
     [Fact]
     public void Tool_names_are_unique() =>
         Assert.Equal(Tools().Count(), Tools().Select(t => t.Attribute.Name ?? t.Method.Name).Distinct().Count());

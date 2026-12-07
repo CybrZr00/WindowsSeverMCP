@@ -9,7 +9,10 @@ namespace WindowsServerMcp.Core.Secrets;
 /// </summary>
 public sealed class KnownSecretScrubber(ISecretStore secrets)
 {
-    public string Scrub(string text)
+    public string Scrub(string text) => string.IsNullOrEmpty(text) ? text : SecretRedactor.RedactText(ScrubValues(text));
+
+    /// <summary>Masks only the values of secrets this server holds, leaving everything else exactly as written.</summary>
+    public string ScrubValues(string text)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -21,6 +24,6 @@ public sealed class KnownSecretScrubber(ISecretStore secrets)
             text = text.Replace(value, SecretRedactor.Mask, StringComparison.Ordinal);
         }
 
-        return SecretRedactor.RedactText(text);
+        return text;
     }
 }

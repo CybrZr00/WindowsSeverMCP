@@ -57,7 +57,11 @@ public sealed record ApprovalRecord(
 /// A fingerprint of the target as previewed (e.g. the file's SHA-256). When the approved call runs,
 /// the tool refuses if the target no longer matches, so what runs is what was approved.
 /// </param>
-public sealed record ActionPreview(string Title, string Summary, string? Details = null, string? Precondition = null);
+/// <param name="Verbatim">
+/// The details are code that will run (a script, a SQL batch). They are shown exactly as written, with only
+/// the values of known secrets masked: pattern-based masking could hide part of the code from the approver.
+/// </param>
+public sealed record ActionPreview(string Title, string Summary, string? Details = null, string? Precondition = null, bool Verbatim = false);
 
 /// <summary>
 /// Marks a Write/Destructive tool that supports a dry run: in preview mode it computes and captures an

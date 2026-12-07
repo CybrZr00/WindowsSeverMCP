@@ -134,7 +134,7 @@ public sealed class SqlTools(
     }
 
     [McpServerTool(Name = "sql_execute", Title = "Run SQL that changes data", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
-    [Description("Runs T-SQL that changes data or schema (INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER, DROP, EXEC, …). Always needs the user's approval: first it does a dry run inside a transaction that is rolled back and shows the user the SQL and the rows affected. After approval the identical call runs inside a transaction and commits only if the row counts still match the dry run. DELETE, DROP, TRUNCATE, ALTER, dynamic SQL and UPDATE without WHERE are classed Destructive. Do not include BEGIN/COMMIT/ROLLBACK: the transaction is managed for you.")]
+    [Description("Runs T-SQL that changes data or schema (INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER, DROP, EXEC, …). Always needs the user's approval: first it does a dry run inside a transaction that is rolled back and shows the user the SQL and the rows affected. After approval the identical call runs inside a transaction and commits only if the row counts still match the dry run. Stored procedures, dynamic SQL and OPENQUERY/OPENROWSET are never dry-run (a rollback cannot undo what they may do): the user approves the SQL text and it runs once. DELETE, DROP, TRUNCATE, ALTER, dynamic SQL and UPDATE without WHERE are classed Destructive. Do not include BEGIN/COMMIT/ROLLBACK: the transaction is managed for you.")]
     [RiskTier(RiskTier.Write)]
     [DynamicTier(typeof(SqlClassifier.TierResolver))]
     [ApprovalPreview]
@@ -177,7 +177,7 @@ public sealed class SqlTools(
         if (!transactional)
         {
             if (action.TryPreview(new ActionPreview(title,
-                    $"{kinds[0]} cannot run inside a transaction, so it was not dry-run.{Warn(warnings)}", Truncate(sql, 20_000))))
+                    $"{kinds[0]} cannot run inside a transaction, so it was not dry-run.{Warn(warnings)}", sql, Verbatim: true)))
             {
                 return null!;
             }
@@ -202,6 +202,18 @@ public sealed class SqlTools(
                 await abort.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            // Procedures, dynamic SQL and remote calls can do things a rollback cannot undo (xp_cmdshell,
+            // mail, Agent jobs, other servers), so they are shown to the approver as text and run only once.
+            var dryRun = classification.IsDryRunSafe;
+            if (!dryRun && action.TryPreview(new ActionPreview(title,
+                    $"{kinds.Count} statement(s): {string.Join("; ", kinds)}. Not dry-run: a stored procedure, dynamic SQL or another server can do things a rollback " +
+                    $"cannot undo, so it runs only after approval, once, inside a transaction that is then committed.{Warn(warnings)}",
+                    sql,
+                    Verbatim: true)))
+            {
+                return null!;
+            }
+
             SqlBatchOutcome outcome;
             try
             {
@@ -215,14 +227,18 @@ public sealed class SqlTools(
             var fingerprint = "rows=" + string.Join(",", outcome.RowCounts);
             if (action.TryPreview(new ActionPreview(title,
                     $"{kinds.Count} statement(s): {string.Join("; ", kinds)}. Dry run (rolled back): {RowsText(outcome.RowCounts)}.{Warn(warnings)}",
-                    $"{Truncate(sql, 20_000)}\n\n-- Dry run inside a transaction that was rolled back --\n-- Row counts per statement: {RowsText(outcome.RowCounts)}",
-                    fingerprint)))
+                    $"{sql}\n\n-- Dry run inside a transaction that was rolled back --\n-- Row counts per statement: {RowsText(outcome.RowCounts)}",
+                    fingerprint,
+                    Verbatim: true)))
             {
                 return null!; // the transaction is rolled back when disposed
             }
 
             // Refuses (and rolls back) when the rows affected differ from what was approved.
-            action.EnsurePrecondition(fingerprint);
+            if (dryRun)
+            {
+                action.EnsurePrecondition(fingerprint);
+            }
             await transaction.CommitAsync(cancellationToken);
             committed = true;
             return new SqlExecuteResult(connection, handle.Database, classification.Tier.ToString(), true, kinds, outcome.RowCounts, outcome.ResultSets, outcome.Messages, stopwatch.ElapsedMilliseconds);

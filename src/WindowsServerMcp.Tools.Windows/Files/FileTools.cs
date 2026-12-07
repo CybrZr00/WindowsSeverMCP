@@ -67,20 +67,14 @@ public sealed partial class FileTools(
         }
 
         max = Math.Clamp(max, 1, 2000);
-        var enumeration = new EnumerationOptions { RecurseSubdirectories = recursive, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.System, MatchCasing = MatchCasing.CaseInsensitive };
         var entries = new List<FileEntry>();
         var truncated = false;
-        foreach (var info in new DirectoryInfo(target.RealPath).EnumerateFileSystemInfos(string.IsNullOrWhiteSpace(pattern) ? "*" : pattern, enumeration))
+        foreach (var info in policy.Enumerate(target, pattern, recursive, filesOnly: false))
         {
             if (entries.Count >= max)
             {
                 truncated = true;
                 break;
-            }
-
-            if (info is FileInfo && policy.IsDeniedName(info.Name))
-            {
-                continue;
             }
 
             var type = info.LinkTarget is not null ? "link" : info is DirectoryInfo ? "folder" : "file";
@@ -169,8 +163,7 @@ public sealed partial class FileTools(
         }
 
         IEnumerable<string> files = target.IsDirectory
-            ? Directory.EnumerateFiles(target.RealPath, string.IsNullOrWhiteSpace(filePattern) ? "*" : filePattern,
-                new EnumerationOptions { RecurseSubdirectories = recursive, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.System, MatchCasing = MatchCasing.CaseInsensitive })
+            ? policy.Enumerate(target, filePattern, recursive, filesOnly: true).Select(f => f.FullName)
             : [target.RealPath];
 
         maxMatches = Math.Clamp(maxMatches, 1, 1000);
@@ -208,7 +201,15 @@ public sealed partial class FileTools(
                         continue;
                     }
 
-                    results.Add(new SearchMatch(file, lineNumber, SecretRedactor.RedactText(line.Length > 400 ? line[..400] + "…" : line)));
+                    // Match the masked text too: otherwise a pattern such as "Password":\s*"a would reveal a
+                    // masked secret one character at a time, without the approval revealSecrets needs.
+                    var shown = SecretRedactor.RedactText(line);
+                    if (!matcher.IsMatch(shown))
+                    {
+                        continue;
+                    }
+
+                    results.Add(new SearchMatch(file, lineNumber, shown.Length > 400 ? shown[..400] + "…" : shown));
                     if (results.Count >= maxMatches)
                     {
                         truncated = true;

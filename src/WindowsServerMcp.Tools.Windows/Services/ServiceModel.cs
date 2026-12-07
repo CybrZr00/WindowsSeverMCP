@@ -1,4 +1,48 @@
+using ModelContextProtocol;
+
 namespace WindowsServerMcp.Tools.Windows.Services;
+
+/// <summary>The start types the tools can set. Boot and System are driver start types and are never set from here.</summary>
+public enum ServiceStartChoice
+{
+    Automatic,
+    AutomaticDelayed,
+    Manual,
+    Disabled,
+}
+
+public static class ServiceStartTypes
+{
+    /// <summary>Accepts the names people and sc.exe use; everything is normalised before any guard looks at it.</summary>
+    public static ServiceStartChoice Parse(string? startType) => (startType ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        "automatic" or "auto" => ServiceStartChoice.Automatic,
+        "automatic-delayed" or "automatic (delayed start)" or "delayed" or "delayed-auto" or "auto-delayed" => ServiceStartChoice.AutomaticDelayed,
+        "manual" or "demand" or "on-demand" => ServiceStartChoice.Manual,
+        "disabled" => ServiceStartChoice.Disabled,
+        var other => throw new McpException($"Unknown start type '{other}'. Use automatic, automatic-delayed, manual or disabled."),
+    };
+
+    /// <summary>True when the service would no longer start by itself, which the protected-service guard must check.</summary>
+    public static bool StopsAutoStart(ServiceStartChoice choice) => choice is ServiceStartChoice.Manual or ServiceStartChoice.Disabled;
+
+    public static string Label(ServiceStartChoice choice) => choice switch
+    {
+        ServiceStartChoice.Automatic => "Automatic",
+        ServiceStartChoice.AutomaticDelayed => "Automatic (Delayed Start)",
+        ServiceStartChoice.Manual => "Manual",
+        _ => "Disabled",
+    };
+
+    /// <summary>The current start type as a choice, or null for Boot/System (drivers) and anything unknown.</summary>
+    internal static ServiceStartChoice? FromWmi(string startMode, bool delayed) => startMode.ToLowerInvariant() switch
+    {
+        "auto" => delayed ? ServiceStartChoice.AutomaticDelayed : ServiceStartChoice.Automatic,
+        "manual" => ServiceStartChoice.Manual,
+        "disabled" => ServiceStartChoice.Disabled,
+        _ => null,
+    };
+}
 
 public sealed record ServiceSummary(
     string Name,
