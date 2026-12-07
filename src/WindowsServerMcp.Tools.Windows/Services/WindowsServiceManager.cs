@@ -98,7 +98,7 @@ public sealed class WindowsServiceManager(EventLogService events)
         IReadOnlyList<ServiceEvent> recent;
         try
         {
-            recent = RecentEvents(displayName, TimeSpan.FromDays(7), 20);
+            recent = RecentEvents(name, displayName, TimeSpan.FromDays(7), 20);
         }
         catch (McpException ex)
         {
@@ -299,14 +299,14 @@ public sealed class WindowsServiceManager(EventLogService events)
         _ => $"0x{exitCode:X8}: {new Win32Exception(unchecked((int)exitCode)).Message}",
     };
 
-    internal IReadOnlyList<ServiceEvent> RecentEvents(string displayName, TimeSpan window, int max)
+    internal IReadOnlyList<ServiceEvent> RecentEvents(string serviceName, string displayName, TimeSpan window, int max)
     {
         var xpath = EventLogXPath.Build(
             levels: null,
             since: window,
             provider: "Service Control Manager",
             eventIds: ScmEventIds,
-            eventData: new Dictionary<string, string> { ["param1"] = displayName });
+            predicate: EventLogXPath.ScmServicePredicate(serviceName, displayName));
 
         return events.Query("System", xpath, contains: null, max: max).Events
             .Select(e => new ServiceEvent(e.Time ?? DateTimeOffset.MinValue, e.EventId, e.Level, e.Message))
@@ -430,7 +430,7 @@ public sealed class WindowsServiceManager(EventLogService events)
 
         try
         {
-            var recent = RecentEvents(controller.DisplayName, TimeSpan.FromMinutes(5), 3)
+            var recent = RecentEvents(controller.ServiceName, controller.DisplayName, TimeSpan.FromMinutes(5), 3)
                 .Where(e => e.Level is "Error" or "Warning")
                 .Select(e => $" [{e.Time:HH:mm:ss} {e.EventId}] {e.Message}");
             why.AddRange(recent);

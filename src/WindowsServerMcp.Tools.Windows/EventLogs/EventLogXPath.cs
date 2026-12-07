@@ -22,7 +22,8 @@ public static class EventLogXPath
         TimeSpan? since,
         string? provider = null,
         IReadOnlyCollection<int>? eventIds = null,
-        IReadOnlyDictionary<string, string>? eventData = null)
+        IReadOnlyDictionary<string, string>? eventData = null,
+        string? predicate = null)
     {
         var system = new List<string>();
 
@@ -58,6 +59,11 @@ public static class EventLogXPath
             predicates.AddRange(eventData.Select(kv => $"EventData[Data[@Name={Quote(kv.Key)}]={Quote(kv.Value)}]"));
         }
 
+        if (!string.IsNullOrWhiteSpace(predicate))
+        {
+            predicates.Add(predicate);
+        }
+
         if (predicates.Count > 0)
         {
             builder.Append('[').Append(string.Join(" and ", predicates)).Append(']');
@@ -65,6 +71,24 @@ public static class EventLogXPath
 
         return builder.ToString();
     }
+
+    // The plain name, and 7036's "name/state": stopped, running, paused.
+    private static readonly string[] ScmBinarySuffixes = ["", "/1", "/4", "/7"];
+
+    /// <summary>
+    /// Matches Service Control Manager events about one service. Their text (param1) carries the display name
+    /// the service had when the event was logged, so a renamed service loses its history on that alone. The
+    /// binary data carries the service's key name as NUL-terminated UTF-16 ("name", or "name/4" for a state
+    /// change), which never changes. The event log compares binary data by prefix, hence the terminators.
+    /// </summary>
+    public static string ScmServicePredicate(string serviceName, string displayName)
+    {
+        var binaries = ScmBinarySuffixes
+            .Select(suffix => $"EventData[Binary='{Utf16Hex(serviceName + suffix + "\0")}']");
+        return $"(EventData[Data[@Name='param1']={Quote(displayName)}] or {string.Join(" or ", binaries)})";
+    }
+
+    private static string Utf16Hex(string value) => Convert.ToHexString(Encoding.Unicode.GetBytes(value));
 
     /// <summary>XPath 1.0 has no escapes: use whichever quote the value does not contain.</summary>
     public static string Quote(string value)

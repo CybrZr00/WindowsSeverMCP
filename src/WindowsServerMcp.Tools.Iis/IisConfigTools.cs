@@ -475,7 +475,8 @@ public sealed class IisConfigTools(
         var before = TextFileCodec.Read(target.RealPath, options.CurrentValue.Files.MaxReadBytes);
         var (after, changes) = AspNetCoreConfigEditor.Apply(before.Text, new AspNetCoreChanges(stdoutLogEnabled, stdoutLogFile, hostingModel, environmentVariables));
 
-        var warnings = new List<string> { "IIS restarts the app when web.config changes. A deployment usually overwrites web.config." };
+        // The file writer already notes that IIS restarts the app on a web.config change.
+        var warnings = new List<string> { "A deployment usually overwrites web.config; app pool environment variables (iis_app_pool_set) survive it." };
         if (stdoutLogEnabled == true)
         {
             var prefix = Environment.ExpandEnvironmentVariables(stdoutLogFile ?? app.AspNetCore?.StdoutLogFile ?? @".\logs\stdout");

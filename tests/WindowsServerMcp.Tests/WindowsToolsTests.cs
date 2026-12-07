@@ -31,6 +31,27 @@ public sealed class EventLogXPathTests
         Assert.Equal("*[EventData[Data[@Name='param1']='World Wide Web Publishing Service']]", xpath);
     }
 
+    [Fact]
+    public void Scm_events_match_the_service_key_name_in_their_binary_data()
+    {
+        var predicate = EventLogXPath.ScmServicePredicate("smcp-test-svc", "SMCP test service (changed)");
+
+        Assert.StartsWith("(EventData[Data[@Name='param1']='SMCP test service (changed)'] or ", predicate, StringComparison.Ordinal);
+        // The binary data of a 7034 and a 7036 event for smcp-test-svc, as logged on Server 2016.
+        Assert.Contains("EventData[Binary='73006D00630070002D0074006500730074002D007300760063000000']", predicate, StringComparison.Ordinal);
+        Assert.Contains("EventData[Binary='73006D00630070002D0074006500730074002D007300760063002F0034000000']", predicate, StringComparison.Ordinal);
+        // No unterminated name: the event log matches binary data by prefix, so that would also find smcp-test-svc2.
+        Assert.DoesNotContain("EventData[Binary='73006D00630070002D0074006500730074002D007300760063']", predicate, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_predicate_is_added_alongside_the_system_filter()
+    {
+        var xpath = EventLogXPath.Build(null, TimeSpan.FromMinutes(1), "Service Control Manager", predicate: "(EventData[Binary='00'])");
+
+        Assert.Equal("*[System[Provider[@Name='Service Control Manager'] and TimeCreated[timediff(@SystemTime) <= 60000]] and (EventData[Binary='00'])]", xpath);
+    }
+
     [Theory]
     [InlineData("plain", "'plain'")]
     [InlineData("O'Brien's service", "\"O'Brien's service\"")]
