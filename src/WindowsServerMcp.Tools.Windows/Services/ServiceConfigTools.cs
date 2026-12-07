@@ -59,7 +59,8 @@ public sealed class ServiceConfigTools(
                  "The account is LocalSystem, LocalService, NetworkService, NT SERVICE\\<name>, a managed account (DOMAIN\\name$), or a user account " +
                  "(DOMAIN\\user, .\\user) with passwordSecret: the name of a secret an administrator stored with 'WindowsServerMcp.Host.exe secrets set <name>' " +
                  "(never a password itself). Give passwordSecret alone to update a user account's password after a reset. A new binaryPath or LocalSystem " +
-                 "needs the Destructive approval. Refuses protected services, drivers, and account or program changes to shared (svchost) services. " +
+                 "needs the Destructive approval. Protected services (including whatever hosts this MCP) keep their account, program and dependencies; " +
+                 "drivers are refused, and so are account or program changes to shared (svchost) services. " +
                  "A running service keeps its old account and program until it restarts. Start type is service_set_start_type; recovery is service_set_recovery.")]
     [RiskTier(RiskTier.Write)]
     [DynamicTier(typeof(ServiceConfigTierResolver))]
@@ -135,6 +136,8 @@ public sealed class ServiceConfigTools(
 
         if (dependencies is not null)
         {
+            // A dependency on a disabled or missing service would stop a protected service starting at the next boot.
+            guard.EnsureMayChange("change the dependencies of", [serviceName]);
             var wanted = ResolveDependencies(dependencies, serviceName);
             if (!wanted.SequenceEqual(config.Dependencies, StringComparer.OrdinalIgnoreCase))
             {

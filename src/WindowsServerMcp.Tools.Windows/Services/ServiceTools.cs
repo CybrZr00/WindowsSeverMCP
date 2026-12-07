@@ -108,7 +108,7 @@ public sealed class ServiceTools(WindowsServiceManager services, ServiceGuard gu
         var (serviceName, displayName, _) = services.Resolve(name);
         if (ServiceStartTypes.StopsAutoStart(target))
         {
-            guard.EnsureMayStop(serviceName, []);
+            guard.EnsureMayChange("turn off automatic start for", [serviceName]);
         }
 
         var (currentLabel, current) = services.CurrentStartType(serviceName);

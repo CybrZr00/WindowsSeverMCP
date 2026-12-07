@@ -274,6 +274,12 @@ public sealed class IisAppSettingsTools(IisManager iis, FileAccessPolicy policy,
             throw new McpException($"Application '{application}' has no physical path.");
         }
 
+        // The file policy keeps the MCP's own folder out of reach anyway; say so instead of "no appsettings files".
+        if (iis.IsOwnPool(app.AppPool))
+        {
+            throw new McpException($"Refusing to use the settings of '{detail.Site.Name}': it hosts this MCP server. Its settings are edited on the server itself.");
+        }
+
         var process = AspNetCoreEnvironment.Resolve(
             app.AspNetCore?.EnvironmentVariables ?? new Dictionary<string, string>(),
             iis.PoolEnvironmentVariables(app.AppPool),

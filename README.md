@@ -135,8 +135,9 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
     secrets listed in `Browser:FillableSecrets`, on the hosts listed for each. The value is masked in
     everything returned, and blacked out in screenshots.
 - **Self-protection.** The server will not stop W3SVC or WAS while hosted in IIS, or its own service
-  when running as a Windows service. It will not stop, recycle or reconfigure its own app pool or site.
-  Services in `ProtectedServices` can't be stopped, disabled, reconfigured, killed or deleted.
+  when running as a Windows service. It will not stop, recycle or reconfigure its own app pool or site,
+  or touch its own settings files. Those services, and any in `ProtectedServices`, can't be stopped,
+  disabled, killed or deleted, and keep their account, program, dependencies and recovery command.
 - **Accounts.** App pools and services that run as a user account get the password from a stored
   secret, named in the call (`passwordSecret`). No tool takes a password, and the MCP's own STS secret
   is refused.
