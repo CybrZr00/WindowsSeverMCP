@@ -29,14 +29,23 @@ public sealed class ServiceGuard(IOptionsMonitor<ServerMcpOptions> options, Serv
         return names;
     }
 
-    public void EnsureMayStop(string serviceName, IEnumerable<string> alsoAffected)
+    public void EnsureMayStop(string serviceName, IEnumerable<string> alsoAffected) =>
+        EnsureMay("stop", new[] { serviceName }.Concat(alsoAffected));
+
+    /// <summary>
+    /// For changes that alter what a service runs or how (account, binary, recovery commands, kill, delete).
+    /// <paramref name="verb"/> completes "Refusing to ...", e.g. "change the account of".
+    /// </summary>
+    public void EnsureMayChange(string verb, IEnumerable<string> services) => EnsureMay(verb, services);
+
+    private void EnsureMay(string verb, IEnumerable<string> services)
     {
         var protectedNames = ProtectedNames();
-        var hit = new[] { serviceName }.Concat(alsoAffected).FirstOrDefault(protectedNames.Contains);
+        var hit = services.FirstOrDefault(protectedNames.Contains);
         if (hit is not null)
         {
             var why = IsHost(hit) ? "it hosts this MCP server" : "it is listed in ServerMcp:Policy:ProtectedServices";
-            throw new McpException($"Refusing to stop '{hit}': {why}. Do this from the console or RDP instead.");
+            throw new McpException($"Refusing to {verb} '{hit}': {why}. Do this from the console or RDP instead.");
         }
     }
 

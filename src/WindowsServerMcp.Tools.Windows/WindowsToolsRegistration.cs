@@ -16,6 +16,8 @@ public static class WindowsToolsRegistration
         services.AddSingleton<EventLogService>();
         services.AddSingleton<WindowsServiceManager>();
         services.AddSingleton<ServiceGuard>();
+        services.AddSingleton<ServiceConfigTierResolver>();
+        services.AddSingleton<ServiceRecoveryTierResolver>();
         services.AddSingleton<Certificates.CertificateStoreReader>();
         services.AddSingleton<Files.FileAccessPolicy>();
         services.AddSingleton<Files.BackupStore>();

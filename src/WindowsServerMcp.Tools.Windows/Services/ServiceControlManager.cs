@@ -153,12 +153,7 @@ internal static partial class ServiceControlManager
     public static void SetStartType(string serviceName, ServiceStartChoice choice)
     {
         using var service = OpenService(serviceName, ServiceChangeConfig | ServiceQueryConfig);
-        var startType = choice switch
-        {
-            ServiceStartChoice.Automatic or ServiceStartChoice.AutomaticDelayed => StartAuto,
-            ServiceStartChoice.Manual => StartDemand,
-            _ => StartDisabled,
-        };
+        var startType = NativeStartType(choice);
 
         if (!Native.ChangeServiceConfig(service, ServiceNoChange, startType, ServiceNoChange, null, null, 0, null, null, null, null))
         {
@@ -267,6 +262,31 @@ internal static partial class ServiceControlManager
             throw Failure("create", serviceName);
         }
     }
+
+    /// <summary>True while the SCM still knows the service, including after it was marked for deletion.</summary>
+    public static bool Exists(string serviceName)
+    {
+        using var manager = OpenManager(ScManagerConnect);
+        using var service = Native.OpenService(manager, serviceName, ServiceQueryStatus);
+        if (!service.IsInvalid)
+        {
+            return true;
+        }
+
+        return Marshal.GetLastPInvokeError() switch
+        {
+            1060 => false,
+            1072 => true,
+            _ => throw Failure("open", serviceName),
+        };
+    }
+
+    internal static uint NativeStartType(ServiceStartChoice choice) => choice switch
+    {
+        ServiceStartChoice.Automatic or ServiceStartChoice.AutomaticDelayed => StartAuto,
+        ServiceStartChoice.Manual => StartDemand,
+        _ => StartDisabled,
+    };
 
     /// <summary>Marks the service for deletion; it disappears once every open handle to it is closed.</summary>
     public static void Delete(string serviceName)

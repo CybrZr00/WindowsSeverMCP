@@ -94,6 +94,11 @@ public sealed class ToolCatalogTests
     [InlineData("iis_aspnetcore_set", RiskTier.Write, true)]
     [InlineData("iis_app_offline", RiskTier.Operate, false)]
     [InlineData("iis_httperr_log", RiskTier.Read, false)]
+    [InlineData("service_set_config", RiskTier.Write, true)]
+    [InlineData("service_set_recovery", RiskTier.Write, true)]
+    [InlineData("service_kill", RiskTier.Write, true)]
+    [InlineData("service_create", RiskTier.Destructive, true)]
+    [InlineData("service_delete", RiskTier.Destructive, true)]
     public void Configuration_tools_have_their_planned_tier(string toolName, RiskTier tier, bool previews)
     {
         var (method, _) = Find(toolName);
