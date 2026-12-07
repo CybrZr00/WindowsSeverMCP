@@ -17,7 +17,7 @@ namespace WindowsServerMcp.Tools.Windows.Files;
 public sealed record ConfigContent(string Path, string Format, string Content, string? Note);
 
 [McpServerToolType]
-public sealed class ConfigTools(FileAccessPolicy policy, FileTools files, IOptionsMonitor<ServerMcpOptions> options)
+public sealed class ConfigTools(FileAccessPolicy policy, FileTools files, JsonConfigEditor json, IOptionsMonitor<ServerMcpOptions> options)
 {
     private static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -102,6 +102,20 @@ public sealed class ConfigTools(FileAccessPolicy policy, FileTools files, IOptio
                           (edit.ValueTreatedAsString ? " (the value was not JSON, so it is written as a string)" : string.Empty);
 
         return files.Apply(target, before, edit.Text, before.Encoding, before.HasBom, $"Set {key} in {target.Path}", "written", description);
+    }
+
+    [McpServerTool(Name = "config_edit_json", Title = "Change several JSON settings", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("Sets and removes several settings in one JSON config file (appsettings.json, a Windows service's settings file) under one approval. Keys are config keys (Logging:LogLevel:Default) or JSON pointers. Values are plain JSON: \"Debug\" sets the string Debug, 25 a number, true a flag, {...} an object, null a null. Missing keys and parent objects are created; use - (or the next index) as the last part of a key to append to an array. Only the changed text is touched, so comments and formatting stay. A backup is taken. Needs the user's approval, which shows the diff. For an IIS site's appsettings, appsettings_set finds the right file for you.")]
+    [RiskTier(RiskTier.Write)]
+    [ApprovalPreview]
+    public FileChangeResult EditJson(
+        [Description("Absolute path of the .json file.")] string path,
+        [Description("Settings to set, config key -> JSON value, e.g. {\"Logging:LogLevel:Default\": \"Debug\", \"Smtp:Port\": 25}.")] Dictionary<string, JsonElement>? set = null,
+        [Description("Config keys to remove, e.g. [\"Features:Beta\"].")] string[]? remove = null)
+    {
+        var target = policy.Resolve(path, FileIntent.Write);
+        var edit = json.Plan(target, JsonConfigEditor.ToNodes(set), remove ?? []);
+        return json.Write(edit, $"Change {edit.Changes.Count} setting(s) in {target.Path}");
     }
 
     private static JsonNode? MaskJson(JsonNode? node, string? name)

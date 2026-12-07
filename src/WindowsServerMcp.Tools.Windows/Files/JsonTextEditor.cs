@@ -8,11 +8,20 @@ namespace WindowsServerMcp.Tools.Windows.Files;
 
 public sealed record JsonEditResult(string Text, string? OldValue, string NewValue, bool Created, bool ValueTreatedAsString);
 
+/// <summary>One key's change in a batch edit. NewValue is null when the key was removed.</summary>
+public sealed record JsonKeyChange(string Key, string? OldValue, string? NewValue, bool Created, bool ValueTreatedAsString)
+{
+    public bool Removed => NewValue is null;
+}
+
 /// <summary>
-/// Changes one value in a JSON (or JSON-with-comments) document by editing its text in place: the
+/// Changes values in a JSON (or JSON-with-comments) document by editing its text in place: the
 /// reader finds the byte range of the value at a pointer and only those bytes are replaced, so
 /// comments, property order, spacing and line endings elsewhere are untouched. New properties
-/// (createMissing) are inserted with the indentation of their siblings.
+/// (createMissing) are inserted with the indentation of their siblings, array items can be appended
+/// ("-" or the next index), and keys can be removed with their comma.
+/// Keys match case-insensitively, as .NET configuration does; a key that appears twice (in any case)
+/// on the path is refused, because ASP.NET Core will not load such a file.
 /// </summary>
 public static class JsonTextEditor
 {
@@ -46,28 +55,19 @@ public static class JsonTextEditor
 
     public static JsonEditResult SetValue(string json, string key, string newValueJson, bool createMissing)
     {
-        var segments = ParsePointer(key);
         var (node, asString) = ParseValue(newValueJson);
+        return SetValue(json, key, node, createMissing, asString);
+    }
+
+    public static JsonEditResult SetValue(string json, string key, JsonNode? node, bool createMissing, bool valueTreatedAsString = false)
+    {
+        var segments = ParsePointer(key);
+        var asString = valueTreatedAsString;
         var bytes = Encoding.UTF8.GetBytes(json);
         var newLine = TextFileCodec.DetectNewLine(json);
         var unit = DetectIndentUnit(json);
 
-        Location location;
-        try
-        {
-            var reader = new Utf8JsonReader(bytes, ReaderOptions);
-            if (!reader.Read())
-            {
-                throw new McpException("The file is empty.");
-            }
-
-            location = Locate(ref reader, segments, 0);
-        }
-        catch (JsonException ex)
-        {
-            throw new McpException($"The file is not valid JSON (line {ex.LineNumber + 1}): {ex.Message}");
-        }
-
+        var location = Find(bytes, segments);
         string edited;
         string? oldValue = null;
         var created = false;
@@ -85,27 +85,173 @@ public static class JsonTextEditor
                 edited = Insert(bytes, missing, segments, node, unit, newLine);
                 break;
 
-            case Missing:
+            case MissingItem item when createMissing:
+                created = true;
+                edited = InsertItem(bytes, item, node, unit, newLine);
+                break;
+
+            case Missing or MissingItem:
                 throw new McpException($"'{key}' does not exist in the file. Pass createMissing=true to add it.");
 
             default:
                 throw new InvalidOperationException();
         }
 
-        Verify(edited, segments, node);
+        Verify(edited, AppendTarget(segments, location), node);
         return new JsonEditResult(edited, oldValue, node?.ToJsonString(Compact) ?? "null", created, asString);
     }
 
+    /// <summary>Removes a property (or array item) together with its comma; comments around it stay.</summary>
+    public static (string Text, string OldValue) Remove(string json, string key)
+    {
+        var segments = ParsePointer(key);
+        if (segments[^1] == "-")
+        {
+            throw new McpException($"'{key}' names the end of an array, not an item; give the item's index to remove it.");
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(json);
+        if (Find(bytes, segments) is not Found found)
+        {
+            throw new McpException($"'{key}' does not exist in the file, so there is nothing to remove.");
+        }
+
+        var oldValue = Encoding.UTF8.GetString(bytes, (int)found.Start, (int)(found.End - found.Start));
+        var next = SkipTrivia(bytes, found.End);
+        string edited;
+        if (next < bytes.Length && bytes[next] == (byte)',')
+        {
+            // A member followed by a comma: take the comma with it.
+            edited = Cut(bytes, WholeLines(bytes, found.MemberStart, next + 1));
+        }
+        else if (found.PreviousEnd is { } previousEnd && SkipTrivia(bytes, previousEnd) is var comma && comma < bytes.Length && bytes[comma] == (byte)',')
+        {
+            // The last member: drop the comma after the one before it instead, leaving any comment there alone.
+            edited = Cut(bytes, (comma, comma + 1), WholeLines(bytes, found.MemberStart, found.End));
+        }
+        else
+        {
+            edited = Cut(bytes, WholeLines(bytes, found.MemberStart, found.End));
+        }
+
+        JsonNode? parentAfter;
+        try
+        {
+            parentAfter = Navigate(JsonNode.Parse(edited, documentOptions: DocumentOptions), segments.SkipLast(1));
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException($"Removing '{key}' produced invalid JSON ({ex.Message}); nothing was written.", ex);
+        }
+
+        // An array closes up, so the index still exists afterwards: check the array got one shorter instead.
+        var gone = Navigate(JsonNode.Parse(json, documentOptions: DocumentOptions), segments.SkipLast(1)) is JsonArray parentBefore
+            ? parentAfter is JsonArray shorter && shorter.Count == parentBefore.Count - 1
+            : Find(Encoding.UTF8.GetBytes(edited), segments) is not Found;
+        if (!gone)
+        {
+            throw new InvalidOperationException($"'{key}' is still there after removing it; nothing was written.");
+        }
+
+        return (edited, oldValue);
+    }
+
+    /// <summary>
+    /// Applies several sets and removes to one document, in order, each on the result of the last. Keys may
+    /// not repeat or overlap (A and A:B), so the outcome does not depend on the order they were given in.
+    /// </summary>
+    public static (string Text, IReadOnlyList<JsonKeyChange> Changes) Edit(string json, IReadOnlyList<(string Key, JsonNode? Value)> set, IReadOnlyList<string> remove, bool createMissing)
+    {
+        var keys = set.Select(s => s.Key).Concat(remove).ToList();
+        if (keys.Count == 0)
+        {
+            throw new McpException("Nothing to do: give at least one key to set or remove.");
+        }
+
+        var paths = keys.Select(k => (Key: k, Path: ParsePointer(k))).ToList();
+        for (var i = 0; i < paths.Count; i++)
+        {
+            for (var j = i + 1; j < paths.Count; j++)
+            {
+                if (IsPrefix(paths[i].Path, paths[j].Path) || IsPrefix(paths[j].Path, paths[i].Path))
+                {
+                    throw new McpException($"'{paths[i].Key}' and '{paths[j].Key}' overlap (the same setting, or one inside the other). Give each setting once.");
+                }
+            }
+        }
+
+        var text = json;
+        var changes = new List<JsonKeyChange>(keys.Count);
+        foreach (var (key, value) in set)
+        {
+            var result = SetValue(text, key, value, createMissing);
+            text = result.Text;
+            changes.Add(new JsonKeyChange(key, result.OldValue, result.NewValue, result.Created, result.ValueTreatedAsString));
+        }
+
+        foreach (var key in remove)
+        {
+            var (edited, oldValue) = Remove(text, key);
+            text = edited;
+            changes.Add(new JsonKeyChange(key, oldValue, null, false, false));
+        }
+
+        return (text, changes);
+    }
+
+    /// <summary>True when the key exists in the document (matched case-insensitively).</summary>
+    public static bool Contains(string json, string key)
+    {
+        try
+        {
+            return Find(Encoding.UTF8.GetBytes(json), ParsePointer(key)) is Found;
+        }
+        catch (McpException)
+        {
+            return false; // e.g. a path that runs into a single value
+        }
+    }
+
+    private static bool IsPrefix(IReadOnlyList<string> shorter, IReadOnlyList<string> longer) =>
+        shorter.Count <= longer.Count && shorter.Select((s, i) => string.Equals(s, longer[i], StringComparison.OrdinalIgnoreCase)).All(x => x);
+
+    private static Location Find(byte[] bytes, IReadOnlyList<string> segments)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(bytes, ReaderOptions);
+            if (!reader.Read())
+            {
+                throw new McpException("The file is empty.");
+            }
+
+            return Locate(ref reader, segments, 0, 0, null);
+        }
+        catch (JsonException ex)
+        {
+            throw new McpException($"The file is not valid JSON (line {ex.LineNumber + 1}): {ex.Message}");
+        }
+    }
+
+    /// <summary>For an append, the index the new item ends up at, so Verify can find it.</summary>
+    private static IReadOnlyList<string> AppendTarget(IReadOnlyList<string> segments, Location location) =>
+        location is MissingItem item ? [.. segments.Take(segments.Count - 1), item.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)] : segments;
+
     private abstract record Location;
 
-    private sealed record Found(long Start, long End) : Location;
+    /// <param name="MemberStart">Where the property name (or, in an array, the item) starts.</param>
+    /// <param name="PreviousEnd">Where the previous member's value ends, if there is one.</param>
+    private sealed record Found(long Start, long End, long MemberStart, long? PreviousEnd) : Location;
+
+    /// <summary>An array append: "-" or the index just past the end.</summary>
+    private sealed record MissingItem(long ArrayStart, long ArrayEnd, long? LastValueEnd, long? LastItemStart, int Count) : Location;
 
     /// <param name="Depth">Index of the first segment that does not exist.</param>
     /// <param name="ObjectStart">Offset of the '{' of the deepest existing object.</param>
     /// <param name="ObjectEnd">Offset of its '}'.</param>
     private sealed record Missing(int Depth, long ObjectStart, long ObjectEnd, long? LastValueEnd, long? LastPropertyStart) : Location;
 
-    private static Location Locate(ref Utf8JsonReader reader, IReadOnlyList<string> segments, int depth)
+    private static Location Locate(ref Utf8JsonReader reader, IReadOnlyList<string> segments, int depth, long memberStart, long? previousEnd)
     {
         if (depth == segments.Count)
         {
@@ -115,7 +261,7 @@ public static class JsonTextEditor
                 reader.Skip();
             }
 
-            return new Found(start, reader.BytesConsumed);
+            return new Found(start, reader.BytesConsumed, depth == 0 ? start : memberStart, previousEnd);
         }
 
         switch (reader.TokenType)
@@ -123,24 +269,26 @@ public static class JsonTextEditor
             case JsonTokenType.StartObject:
             {
                 var objectStart = reader.TokenStartIndex;
-                var caseInsensitive = default(Utf8JsonReader);
-                var hasCaseInsensitive = false;
+                var match = default(Utf8JsonReader);
+                var matches = new List<string>();
+                long matchStart = 0;
+                long? matchPrevious = null;
                 long? lastValueEnd = null, lastPropertyStart = null;
 
                 while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
                 {
                     var propertyStart = reader.TokenStartIndex;
-                    var name = reader.GetString();
-                    if (string.Equals(name, segments[depth], StringComparison.Ordinal))
+                    var name = reader.GetString()!;
+                    if (string.Equals(name, segments[depth], StringComparison.OrdinalIgnoreCase))
                     {
-                        reader.Read();
-                        return Locate(ref reader, segments, depth + 1);
-                    }
+                        if (matches.Count == 0)
+                        {
+                            match = reader; // copy of the reader state at this property
+                            matchStart = propertyStart;
+                            matchPrevious = lastValueEnd;
+                        }
 
-                    if (!hasCaseInsensitive && string.Equals(name, segments[depth], StringComparison.OrdinalIgnoreCase))
-                    {
-                        caseInsensitive = reader; // copy of the reader state at this property
-                        hasCaseInsensitive = true;
+                        matches.Add(name);
                     }
 
                     reader.Read();
@@ -153,11 +301,17 @@ public static class JsonTextEditor
                     lastPropertyStart = propertyStart;
                 }
 
-                if (hasCaseInsensitive)
+                if (matches.Count > 1)
                 {
-                    // .NET configuration keys are case-insensitive; fall back when there is no exact match.
-                    caseInsensitive.Read();
-                    return Locate(ref caseInsensitive, segments, depth + 1);
+                    throw new McpException(
+                        $"{Path(segments, depth)} has '{segments[depth]}' {matches.Count} times ({string.Join(", ", matches.Select(m => $"\"{m}\""))}). " +
+                        "Configuration keys are case-insensitive and ASP.NET Core refuses a file with duplicates, so fix that first (fs_replace_text).");
+                }
+
+                if (matches.Count == 1)
+                {
+                    match.Read();
+                    return Locate(ref match, segments, depth + 1, matchStart, matchPrevious);
                 }
 
                 return new Missing(depth, objectStart, reader.TokenStartIndex, lastValueEnd, lastPropertyStart);
@@ -165,28 +319,41 @@ public static class JsonTextEditor
 
             case JsonTokenType.StartArray:
             {
-                if (!int.TryParse(segments[depth], out var wanted) || wanted < 0)
+                var arrayStart = reader.TokenStartIndex;
+                var append = segments[depth] == "-";
+                if (!append && (!int.TryParse(segments[depth], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _) ))
                 {
-                    throw new McpException($"'{segments[depth]}' is not an array index (the value at {Path(segments, depth)} is an array).");
+                    throw new McpException($"'{segments[depth]}' is not an array index (the value at {Path(segments, depth)} is an array). Use a number, or - to add to the end.");
                 }
 
+                var wanted = append ? -1 : int.Parse(segments[depth], System.Globalization.CultureInfo.InvariantCulture);
                 var index = 0;
+                long? lastValueEnd = null, lastItemStart = null;
                 while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                 {
                     if (index == wanted)
                     {
-                        return Locate(ref reader, segments, depth + 1);
+                        return Locate(ref reader, segments, depth + 1, reader.TokenStartIndex, lastValueEnd);
                     }
 
+                    lastItemStart = reader.TokenStartIndex;
                     if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
                     {
                         reader.Skip();
                     }
 
+                    lastValueEnd = reader.BytesConsumed;
                     index++;
                 }
 
-                throw new McpException($"Index {wanted} is out of range: the array at {Path(segments, depth)} has {index} item(s).");
+                if ((append || wanted == index) && depth == segments.Count - 1)
+                {
+                    return new MissingItem(arrayStart, reader.TokenStartIndex, lastValueEnd, lastItemStart, index);
+                }
+
+                throw new McpException(append || wanted == index
+                    ? $"Items can only be added at the end of a key: {Path(segments, depth + 1)} does not exist yet."
+                    : $"Index {wanted} is out of range: the array at {Path(segments, depth)} has {index} item(s). Use {index} or - to add one.");
             }
 
             default:
@@ -230,6 +397,81 @@ public static class JsonTextEditor
         return Splice(bytes, contentEnd, missing.ObjectEnd, entry);
     }
 
+    private static string InsertItem(byte[] bytes, MissingItem item, JsonNode? node, string unit, string newLine)
+    {
+        if (item.LastValueEnd is { } lastValueEnd)
+        {
+            // Same line as the items when they share one ([1, 2] -> [1, 2, 3]), else a new line at their indent.
+            var sameLine = !Encoding.UTF8.GetString(bytes, (int)item.ArrayStart, (int)(item.LastItemStart!.Value - item.ArrayStart)).Contains('\n', StringComparison.Ordinal);
+            var indent = IndentOfLine(bytes, item.LastItemStart.Value);
+            var value = Format(node, indent, unit, newLine);
+            return Splice(bytes, lastValueEnd, lastValueEnd, sameLine ? $", {value}" : $",{newLine}{indent}{value}");
+        }
+
+        var parentIndent = IndentOfLine(bytes, item.ArrayStart);
+        var childIndent = parentIndent + unit;
+        var contentEnd = item.ArrayEnd;
+        while (contentEnd > item.ArrayStart + 1 && bytes[contentEnd - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+        {
+            contentEnd--;
+        }
+
+        return Splice(bytes, contentEnd, item.ArrayEnd, $"{newLine}{childIndent}{Format(node, childIndent, unit, newLine)}{newLine}{parentIndent}");
+    }
+
+    /// <summary>Widens [start, end) to whole lines (indent and line break included) when nothing else shares those lines.</summary>
+    private static (long Start, long End) WholeLines(byte[] bytes, long start, long end)
+    {
+        var lineStart = start;
+        while (lineStart > 0 && bytes[lineStart - 1] is (byte)' ' or (byte)'\t')
+        {
+            lineStart--;
+        }
+
+        var lineEnd = end;
+        while (lineEnd < bytes.Length && bytes[lineEnd] is (byte)' ' or (byte)'\t')
+        {
+            lineEnd++;
+        }
+
+        var startsLine = lineStart == 0 || bytes[lineStart - 1] == (byte)'\n';
+        var breakLength = lineEnd < bytes.Length && bytes[lineEnd] == (byte)'\n' ? 1
+            : lineEnd + 1 < bytes.Length && bytes[lineEnd] == (byte)'\r' && bytes[lineEnd + 1] == (byte)'\n' ? 2
+            : lineEnd == bytes.Length ? 0 : -1;
+        return startsLine && breakLength >= 0 ? (lineStart, lineEnd + breakLength) : (start, end);
+    }
+
+    /// <summary>The text with the given (non-overlapping) byte ranges taken out.</summary>
+    private static string Cut(byte[] bytes, params (long Start, long End)[] ranges)
+    {
+        var builder = new StringBuilder();
+        long position = 0;
+        foreach (var (start, end) in ranges.OrderBy(r => r.Start))
+        {
+            builder.Append(Encoding.UTF8.GetString(bytes, (int)position, (int)(start - position)));
+            position = end;
+        }
+
+        builder.Append(Encoding.UTF8.GetString(bytes, (int)position, (int)(bytes.Length - position)));
+        return builder.ToString();
+    }
+
+    /// <summary>Follows the segments down a parsed document, matching keys case-insensitively; null when the path is not there.</summary>
+    private static JsonNode? Navigate(JsonNode? node, IEnumerable<string> segments)
+    {
+        foreach (var segment in segments)
+        {
+            node = node switch
+            {
+                JsonObject obj => obj.FirstOrDefault(p => string.Equals(p.Key, segment, StringComparison.OrdinalIgnoreCase)).Value,
+                JsonArray array when int.TryParse(segment, out var i) && i >= 0 && i < array.Count => array[i],
+                _ => null,
+            };
+        }
+
+        return node;
+    }
+
     private static void Verify(string edited, IReadOnlyList<string> segments, JsonNode? expected)
     {
         JsonNode? current;
@@ -242,18 +484,7 @@ public static class JsonTextEditor
             throw new InvalidOperationException($"The edit produced invalid JSON ({ex.Message}); nothing was written.", ex);
         }
 
-        foreach (var segment in segments)
-        {
-            current = current switch
-            {
-                JsonObject obj => obj.FirstOrDefault(p => p.Key == segment).Value
-                                  ?? obj.FirstOrDefault(p => string.Equals(p.Key, segment, StringComparison.OrdinalIgnoreCase)).Value,
-                JsonArray array when int.TryParse(segment, out var i) && i < array.Count => array[i],
-                _ => null,
-            };
-        }
-
-        if (!JsonNode.DeepEquals(current, expected))
+        if (!JsonNode.DeepEquals(Navigate(current, segments), expected))
         {
             throw new InvalidOperationException("The edit did not produce the expected value; nothing was written.");
         }

@@ -105,6 +105,45 @@ public sealed partial class ApprovalFlowTests : IClassFixture<FileToolsFactory>
     }
 
     [Fact]
+    public async Task Several_json_settings_change_under_one_approval_with_secrets_masked()
+    {
+        var path = NewFile("service.json", "{\n  // comment\n  \"Smtp\": { \"Host\": \"mail\", \"Password\": \"hunter2\" },\n  \"Beta\": true\n}\n");
+        await using var client = await _factory.CreateMcpClientAsync();
+        var args = new Dictionary<string, object?>
+        {
+            ["path"] = path,
+            ["set"] = JsonDocument.Parse("{\"Smtp:Host\": \"relay\", \"Smtp:Port\": 25, \"Smtp:Password\": \"s3cret\"}").RootElement,
+            ["remove"] = JsonDocument.Parse("[\"Beta\"]").RootElement,
+        };
+
+        var held = await client.CallToolAsync("config_edit_json", args, cancellationToken: Ct);
+        Assert.StartsWith("NOT RUN YET", Text(held), StringComparison.Ordinal);
+        var record = Store.Get(ApprovalIdFrom(held))!;
+        Assert.Contains("Smtp:Host: \"mail\" -> \"relay\"", record.Summary, StringComparison.Ordinal);
+        Assert.Contains("Smtp:Port: (new) 25", record.Summary, StringComparison.Ordinal);
+        Assert.Contains("Beta: removed (was true)", record.Summary, StringComparison.Ordinal);
+        foreach (var secret in new[] { "hunter2", "s3cret" })
+        {
+            Assert.DoesNotContain(secret, record.Summary, StringComparison.Ordinal);
+            Assert.DoesNotContain(secret, record.Details, StringComparison.Ordinal);
+        }
+
+        Decide(record.Id, ApprovalStatus.Approved);
+        var ran = await client.CallToolAsync("config_edit_json", args, cancellationToken: Ct);
+        Assert.NotEqual(true, ran.IsError);
+        Assert.Equal("written", JsonDocument.Parse(Text(ran)).RootElement.GetProperty("action").GetString());
+
+        var written = File.ReadAllText(path);
+        Assert.Contains("// comment", written, StringComparison.Ordinal);
+        using var document = JsonDocument.Parse(written, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
+        var smtp = document.RootElement.GetProperty("Smtp");
+        Assert.Equal("relay", smtp.GetProperty("Host").GetString());
+        Assert.Equal(25, smtp.GetProperty("Port").GetInt32());
+        Assert.Equal("s3cret", smtp.GetProperty("Password").GetString());
+        Assert.False(document.RootElement.TryGetProperty("Beta", out _));
+    }
+
+    [Fact]
     public async Task A_tool_without_dry_run_support_never_runs_before_approval()
     {
         await using var client = await _factory.CreateMcpClientAsync();
