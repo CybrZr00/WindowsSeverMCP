@@ -67,7 +67,7 @@ public static partial class ToolGateway
             {
                 // An unknown name would otherwise resolve to Destructive and open an approval request for nothing.
                 await AuditAsync(AuditOutcome.Blocked, "unknown tool");
-                return ErrorResult($"There is no tool named '{(toolName.Length > 100 ? toolName[..100] + "…" : toolName)}'.");
+                return ErrorResult($"There is no tool named '{(toolName.Length > 100 ? toolName[..100] + "..." : toolName)}'.");
             }
 
             var decision = ToolPolicy.Evaluate(toolName, tier, options.Policy);

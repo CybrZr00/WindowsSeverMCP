@@ -118,10 +118,10 @@ public static class SqlClassifier
             }
 
             var text = sql.Substring(node.StartOffset, node.FragmentLength).Trim();
-            Statements.Add(new SqlStatementInfo(kind, tier, text.Length > 300 ? text[..300] + "…" : text, node.StartLine, transactional, warning, dryRunSafe));
+            Statements.Add(new SqlStatementInfo(kind, tier, text.Length > 300 ? text[..300] + "..." : text, node.StartLine, transactional, warning, dryRunSafe));
         }
 
-        /// <summary>Procedures, dynamic SQL, INSERT … EXEC and statements this classifier does not know.</summary>
+        /// <summary>Procedures, dynamic SQL, INSERT ... EXEC and statements this classifier does not know.</summary>
         private static bool NotDryRunSafe(TSqlStatement node, string kind, string? warning) =>
             node is ExecuteStatement
             || (node is InsertStatement { InsertSpecification.InsertSource: ExecuteInsertSource })

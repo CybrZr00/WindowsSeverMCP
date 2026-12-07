@@ -1,3 +1,4 @@
+using WindowsServerMcp.Tools.Iis;
 using WindowsServerMcp.Tools.Iis.Logs;
 
 namespace WindowsServerMcp.Tests;
@@ -105,4 +106,119 @@ public sealed class IisLogSummaryTests
         Assert.False(filter.Matches(Entry(1, "/api/orders", 404, 1500)));  // status
         Assert.False(filter.Matches(Entry(1, "/api/pay", 500, 1500)));     // path
     }
+}
+
+public sealed class IisLogWindowTests : IDisposable
+{
+    private const string Header = "#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username c-ip cs(User-Agent) cs(Referer) sc-status sc-substatus sc-win32-status time-taken";
+    private static readonly DateTime Midnight = new(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+    private readonly string _directory = Directory.CreateTempSubdirectory("smcp-w3c-").FullName;
+
+    public void Dispose() => Directory.Delete(_directory, recursive: true);
+
+    /// <summary>A day's log: one request every <paramref name="every"/>, with a restart (and a reordered #Fields) at noon.</summary>
+    private string WriteDay(string name, TimeSpan every)
+    {
+        var path = Path.Combine(_directory, name);
+        using var writer = new StreamWriter(path) { NewLine = "\r\n" };
+        writer.WriteLine("#Software: Microsoft Internet Information Services 10.0");
+        writer.WriteLine(Header);
+        var restarted = false;
+        for (var t = Midnight; t < Midnight.AddDays(1); t += every)
+        {
+            if (!restarted && t.Hour >= 12)
+            {
+                // After a restart IIS writes the directives again; here the status column moves to the front.
+                writer.WriteLine("#Fields: sc-status date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username c-ip cs(User-Agent) cs(Referer) sc-substatus sc-win32-status time-taken");
+                restarted = true;
+            }
+
+            var stamp = t.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+            writer.WriteLine(restarted
+                ? $"201 {stamp} 10.0.0.1 GET /after - 443 - 1.1.1.1 agent - 0 0 15"
+                : $"{stamp} 10.0.0.1 GET /before - 443 - 1.1.1.1 agent - 200 0 0 15");
+        }
+
+        return path;
+    }
+
+    [Fact]
+    public void Reading_starts_at_the_window_not_at_midnight_and_keeps_the_column_map()
+    {
+        var path = WriteDay("u_ex261201.log", TimeSpan.FromSeconds(5)); // 17,280 lines
+        var since = Midnight.AddHours(23);
+
+        using (var stream = File.OpenRead(path))
+        {
+            var start = W3cLogSeek.FindWindowStart(stream, since);
+            Assert.True(start > stream.Length * 0.9, $"Started at {start} of {stream.Length}.");
+        }
+
+        long lines = 0;
+        var truncated = true;
+        var entries = new IisLogReader().Read(_directory, since, 1_000_000, (l, t) => (lines, truncated) = (l, t)).ToList();
+
+        Assert.Equal(720, entries.Count); // one per 5 s for the last hour
+        Assert.All(entries, e => Assert.Equal(("/after", 201), (e.UriStem, e.Status))); // mapped with the noon #Fields
+        Assert.False(truncated);
+        Assert.True(lines < 1000, $"Scanned {lines} lines.");
+    }
+
+    [Fact]
+    public void Over_the_line_limit_the_newest_requests_are_kept()
+    {
+        WriteDay("u_ex261201.log", TimeSpan.FromSeconds(10));
+        var since = Midnight;
+
+        var truncated = false;
+        var entries = new IisLogReader().Read(_directory, since, 500, (_, t) => truncated = t).ToList();
+
+        Assert.True(truncated);
+        Assert.InRange(entries.Count, 490, 500);
+        Assert.Equal(Midnight.AddDays(1).AddSeconds(-10), entries[^1].TimeUtc); // the last request of the day is there
+    }
+
+    [Fact]
+    public void Keep_last_counts_lines_from_the_end()
+    {
+        var bytes = System.Text.Encoding.ASCII.GetBytes("a\nbb\nccc\ndddd\n");
+        using var stream = new MemoryStream(bytes);
+
+        Assert.Equal((5L, 2L, true), W3cLogSeek.KeepLast(stream, 0, bytes.Length, 2)); // "ccc\ndddd\n"
+        Assert.Equal((0L, 4L, false), W3cLogSeek.KeepLast(stream, 0, bytes.Length, 10));
+    }
+}
+
+public sealed class AspNetCoreEnvironmentTests
+{
+    private static Dictionary<string, string> Vars(params (string Name, string Value)[] items) =>
+        items.ToDictionary(i => i.Name, i => i.Value, StringComparer.OrdinalIgnoreCase);
+
+    [Fact]
+    public void Web_config_beats_the_app_pool_which_beats_the_machine()
+    {
+        var machine = Vars(("ASPNETCORE_ENVIRONMENT", "Production"), ("Feature__X", "machine"));
+        var pool = Vars(("ASPNETCORE_ENVIRONMENT", "Staging"), ("Feature__X", "pool"));
+
+        var fromPool = AspNetCoreEnvironment.Resolve(Vars(), pool, machine, "ShopPool");
+        Assert.Equal("Staging", fromPool.Name);
+        Assert.Contains("app pool 'ShopPool'", fromPool.Source, StringComparison.Ordinal);
+        Assert.Equal("pool", fromPool.Variables["Feature__X"].Value);
+
+        var fromWebConfig = AspNetCoreEnvironment.Resolve(Vars(("ASPNETCORE_ENVIRONMENT", "Development")), pool, machine);
+        Assert.Equal("Development", fromWebConfig.Name);
+        Assert.Equal(AspNetCoreEnvironment.WebConfigSource + " ASPNETCORE_ENVIRONMENT", fromWebConfig.Source);
+    }
+
+    [Fact]
+    public void Aspnetcore_environment_beats_dotnet_environment_whatever_the_level()
+    {
+        var result = AspNetCoreEnvironment.Resolve(Vars(("DOTNET_ENVIRONMENT", "Development")), Vars(), Vars(("ASPNETCORE_ENVIRONMENT", "Staging")));
+
+        Assert.Equal("Staging", result.Name);
+    }
+
+    [Fact]
+    public void Nothing_set_means_production() =>
+        Assert.Equal("Production", AspNetCoreEnvironment.Resolve(Vars(), Vars(), Vars(("PATH", "anything"))).Name);
 }

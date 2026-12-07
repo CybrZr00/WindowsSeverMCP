@@ -56,30 +56,46 @@ public sealed class EventLogXPathTests
 public sealed class ServiceParsingTests
 {
     [Fact]
-    public void Recovery_actions_are_parsed_from_the_registry_blob()
+    public void Recovery_settings_are_reported_in_seconds_with_never_as_null()
     {
-        // reset 86400 s, two placeholder pointers, 3 actions, array pointer, then {type, delay ms} pairs.
-        var ints = new[] { 86400, 0, 0, 3, 1, 1, 60000, 1, 120000, 0, 0 };
-        var blob = ints.SelectMany(BitConverter.GetBytes).ToArray();
+        var config = new FailureActionsConfig(
+            TimeSpan.FromDays(1),
+            null,
+            @"C:\Tools\alert.cmd",
+            [new(RecoveryActionType.Restart, TimeSpan.FromMinutes(1)), new(RecoveryActionType.Restart, TimeSpan.FromMinutes(2)), new(RecoveryActionType.None, TimeSpan.Zero)],
+            OnNonCrashFailures: true);
 
-        var recovery = RecoveryParser.Parse(blob);
+        var recovery = RecoveryOptions.From(config);
 
         Assert.NotNull(recovery);
         Assert.Equal(86400, recovery.ResetFailCountAfterSeconds);
         Assert.Equal(["restart service", "restart service", "none"], recovery.Actions.Select(a => a.Action));
         Assert.Equal([60, 120, 0], recovery.Actions.Select(a => a.DelaySeconds));
+        Assert.True(recovery.OnNonCrashFailures);
+        Assert.Null(RecoveryOptions.From(config with { ResetPeriod = null })!.ResetFailCountAfterSeconds);
     }
 
-    [Theory]
-    [InlineData(null)]
-    [InlineData(new byte[] { 1, 2, 3 })]
-    public void Recovery_parser_tolerates_missing_or_short_values(byte[]? blob) => Assert.Null(RecoveryParser.Parse(blob));
-
     [Fact]
-    public void Recovery_parser_rejects_an_action_count_beyond_the_blob()
+    public void No_recovery_configured_is_null() =>
+        Assert.Null(RecoveryOptions.From(new FailureActionsConfig(null, null, null, [], false)));
+
+    [Theory]
+    [InlineData(0u, 0u, null)]
+    [InlineData(1066u, 42u, "own error code 42")]
+    [InlineData(0x80070005u, 0u, "0x80070005")] // above int.MaxValue: used to throw OverflowException
+    [InlineData(1067u, 0u, "0x0000042B")]
+    public void Exit_codes_are_read_as_dwords_and_explained(uint exitCode, uint specific, string? expected)
     {
-        var blob = new[] { 0, 0, 0, 50, 0 }.SelectMany(BitConverter.GetBytes).ToArray();
-        Assert.Null(RecoveryParser.Parse(blob));
+        var meaning = WindowsServiceManager.DescribeExitCode(exitCode, specific);
+
+        if (expected is null)
+        {
+            Assert.Null(meaning);
+        }
+        else
+        {
+            Assert.Contains(expected, meaning, StringComparison.Ordinal);
+        }
     }
 
     [Theory]

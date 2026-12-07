@@ -1,7 +1,9 @@
 using System.ComponentModel;
+using Microsoft.Extensions.Options;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
 using WindowsServerMcp.Core.Approvals;
+using WindowsServerMcp.Core.Configuration;
 using WindowsServerMcp.Core.Policy;
 
 namespace WindowsServerMcp.Tools.Windows.Services;
@@ -9,10 +11,10 @@ namespace WindowsServerMcp.Tools.Windows.Services;
 public sealed record ServiceListResult(int Count, int Total, IReadOnlyList<ServiceSummary> Services);
 
 [McpServerToolType]
-public sealed class ServiceTools(WindowsServiceManager services, ServiceGuard guard, ToolActionContext action)
+public sealed class ServiceTools(WindowsServiceManager services, ServiceGuard guard, ToolActionContext action, IOptionsMonitor<ServerMcpOptions> options)
 {
     [McpServerTool(Name = "services_list", Title = "List services", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Windows services with status, start type (including delayed and trigger start), account and PID. Filter by status, start type or name. Set problemsOnly to list only automatic services that are not running.")]
+    [Description("Windows services with status, start type (including delayed and trigger start), account and PID. Filter by status, start type or name. Set problemsOnly to list only automatic services that are not running (the same check server_health makes, so services in ServerMcp:Health:IgnoredStoppedServices are left out).")]
     [RiskTier(RiskTier.Read)]
     public ServiceListResult List(
         [Description("running, stopped or all (default).")] string status = "all",
@@ -25,7 +27,8 @@ public sealed class ServiceTools(WindowsServiceManager services, ServiceGuard gu
 
         if (problemsOnly)
         {
-            filtered = filtered.Where(r => r.IsAutomatic && !r.Trigger && !r.State.Equals("Running", StringComparison.OrdinalIgnoreCase));
+            var ignored = new NamePatterns(options.CurrentValue.Health.IgnoredStoppedServices);
+            filtered = filtered.Where(r => r.IsAutomatic && !r.Trigger && !ignored.Matches(r.Name) && !r.State.Equals("Running", StringComparison.OrdinalIgnoreCase));
         }
 
         filtered = status.Trim().ToLowerInvariant() switch
@@ -59,7 +62,7 @@ public sealed class ServiceTools(WindowsServiceManager services, ServiceGuard gu
     public ServiceDetail Get([Description("Service name or display name.")] string name) => services.Get(name);
 
     [McpServerTool(Name = "service_start", Title = "Start a service", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Starts a service and waits until it is running. Audited.")]
+    [Description("Starts a service and waits until it is running. A service that is already starting is waited for, a paused one is resumed, and one that crashes while starting fails straight away with its exit code and recent SCM events. Audited.")]
     [RiskTier(RiskTier.Operate)]
     public ServiceControlResult Start(
         [Description("Service name or display name.")] string name,
@@ -121,7 +124,7 @@ public sealed class ServiceTools(WindowsServiceManager services, ServiceGuard gu
 
         if (action.TryPreview(new ActionPreview(
                 $"Set {displayName} to {ServiceStartTypes.Label(target)}",
-                $"{displayName} ({serviceName}): start type {currentLabel} → {ServiceStartTypes.Label(target)}.",
+                $"{displayName} ({serviceName}): start type {currentLabel} -> {ServiceStartTypes.Label(target)}.",
                 null,
                 currentLabel)))
         {

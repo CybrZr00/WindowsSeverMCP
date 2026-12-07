@@ -91,6 +91,10 @@ public sealed class WindowsServiceManager(EventLogService events)
         var row = new ServiceRow(name, displayName, item["State"] as string ?? "Unknown", item["StartMode"] as string ?? "Unknown",
             delayed, trigger, item["StartName"] as string, Convert.ToInt32(item["ProcessId"] ?? 0) is var pid and not 0 ? pid : null);
 
+        // Exit codes are DWORDs: HRESULT-style values above 0x7FFFFFFF overflow an int.
+        var exitCode = item["ExitCode"] is uint e ? e : 0u;
+        var specificExitCode = item["ServiceSpecificExitCode"] is uint se ? se : 0u;
+
         IReadOnlyList<ServiceEvent> recent;
         try
         {
@@ -110,8 +114,9 @@ public sealed class WindowsServiceManager(EventLogService events)
             ProcessId: row.ProcessId,
             BinaryPath: item["PathName"] as string,
             Description: item["Description"] as string,
-            ExitCode: Convert.ToInt32(item["ExitCode"] ?? 0),
-            ServiceSpecificExitCode: Convert.ToInt32(item["ServiceSpecificExitCode"] ?? 0),
+            ExitCode: exitCode,
+            ServiceSpecificExitCode: specificExitCode,
+            ExitCodeMeaning: DescribeExitCode(exitCode, specificExitCode),
             CanStop: SafeGet(() => controller.CanStop),
             DependsOn: SafeGet(() => controller.ServicesDependedOn.Select(Dependency).ToList()) ?? [],
             Dependents: SafeGet(() => controller.DependentServices.Select(Dependency).ToList()) ?? [],
@@ -123,9 +128,25 @@ public sealed class WindowsServiceManager(EventLogService events)
     {
         using var controller = Open(nameOrDisplayName);
         var previous = controller.Status;
-        if (previous == ServiceControllerStatus.Running)
+        var clock = Stopwatch.StartNew();
+        switch (previous)
         {
-            return Result(controller, previous, [], "Already running.");
+            case ServiceControllerStatus.Running:
+                return Result(controller, previous, [], "Already running.");
+
+            case ServiceControllerStatus.StartPending or ServiceControllerStatus.ContinuePending:
+                WaitUntilRunning(controller, timeout);
+                return Result(controller, previous, [], $"'{controller.DisplayName}' was already starting; it is now running.");
+
+            case ServiceControllerStatus.Paused or ServiceControllerStatus.PausePending:
+                Wait(controller, ServiceControllerStatus.Paused, timeout);
+                Control(controller, controller.Continue);
+                Wait(controller, ServiceControllerStatus.Running, Remaining(timeout, clock));
+                return Result(controller, previous, [], $"Resumed '{controller.DisplayName}' (it was paused).");
+
+            case ServiceControllerStatus.StopPending:
+                Wait(controller, ServiceControllerStatus.Stopped, timeout);
+                break;
         }
 
         if (controller.StartType == ServiceStartMode.Disabled)
@@ -134,7 +155,7 @@ public sealed class WindowsServiceManager(EventLogService events)
         }
 
         Control(controller, () => controller.Start());
-        Wait(controller, ServiceControllerStatus.Running, timeout);
+        WaitUntilRunning(controller, Remaining(timeout, clock));
         return Result(controller, previous, [], $"Started '{controller.DisplayName}'.");
     }
 
@@ -142,14 +163,29 @@ public sealed class WindowsServiceManager(EventLogService events)
     {
         using var controller = Open(nameOrDisplayName);
         var previous = controller.Status;
-        if (previous == ServiceControllerStatus.Stopped)
+        switch (previous)
         {
-            return Result(controller, previous, [], "Already stopped.");
+            case ServiceControllerStatus.Stopped:
+                return Result(controller, previous, [], "Already stopped.");
+
+            case ServiceControllerStatus.StopPending:
+                Wait(controller, ServiceControllerStatus.Stopped, timeout);
+                return Result(controller, previous, [], $"'{controller.DisplayName}' was already stopping; it has now stopped.");
+
+            case ServiceControllerStatus.StartPending or ServiceControllerStatus.ContinuePending or ServiceControllerStatus.PausePending:
+                // A service in a pending state rejects control requests; let it settle first.
+                Settle(controller, timeout);
+                if (controller.Status == ServiceControllerStatus.Stopped)
+                {
+                    return Result(controller, previous, [], $"'{controller.DisplayName}' stopped by itself while starting.");
+                }
+
+                break;
         }
 
         if (!controller.CanStop)
         {
-            throw new McpException($"'{controller.DisplayName}' does not accept stop requests right now (status {previous}).");
+            throw new McpException($"'{controller.DisplayName}' does not accept stop requests right now (status {controller.Status}).");
         }
 
         var runningDependents = RunningDependents(controller);
@@ -160,9 +196,30 @@ public sealed class WindowsServiceManager(EventLogService events)
                 "Call again with stopDependents=true if that is intended.");
         }
 
-        Control(controller, () => controller.Stop(stopDependentServices: stopDependents));
-        Wait(controller, ServiceControllerStatus.Stopped, timeout);
-        return Result(controller, previous, runningDependents, $"Stopped '{controller.DisplayName}'.");
+        // Stop dependents ourselves, in the order the SCM gives (reverse start order), each with the caller's
+        // timeout. ServiceController.Stop(true) waits a fixed 30 s per dependent and lets a TimeoutException escape.
+        var stopped = new List<string>();
+        try
+        {
+            foreach (var dependent in SafeGet(() => controller.DependentServices) ?? [])
+            {
+                using (dependent)
+                {
+                    if (StopOne(dependent, timeout))
+                    {
+                        stopped.Add(dependent.ServiceName);
+                    }
+                }
+            }
+
+            StopOne(controller, timeout);
+        }
+        catch (McpException ex) when (stopped.Count > 0)
+        {
+            throw new McpException($"{ex.Message} These dependents were already stopped: {string.Join(", ", stopped)}.");
+        }
+
+        return Result(controller, previous, stopped, $"Stopped '{controller.DisplayName}'.");
     }
 
     public ServiceControlResult Restart(string nameOrDisplayName, bool stopDependents, TimeSpan timeout)
@@ -171,33 +228,52 @@ public sealed class WindowsServiceManager(EventLogService events)
         var previous = controller.Status;
         var runningDependents = RunningDependents(controller);
 
-        if (previous != ServiceControllerStatus.Stopped)
+        McpException? failure = null;
+        try
         {
-            Stop(controller.ServiceName, stopDependents, timeout);
+            if (previous != ServiceControllerStatus.Stopped)
+            {
+                Stop(controller.ServiceName, stopDependents, timeout);
+            }
+
+            Start(controller.ServiceName, timeout);
+        }
+        catch (McpException ex)
+        {
+            failure = ex;
         }
 
-        Start(controller.ServiceName, timeout);
-
+        // Whatever happened above, bring back the dependents that were running, in start order.
         var restarted = new List<string>();
-        foreach (var dependent in runningDependents)
+        var leftStopped = new List<string>();
+        foreach (var dependent in Enumerable.Reverse(runningDependents))
         {
             try
             {
-                Start(dependent, timeout);
-                restarted.Add(dependent);
+                if (Start(dependent, timeout).PreviousStatus != nameof(ServiceControllerStatus.Running))
+                {
+                    restarted.Add(dependent);
+                }
             }
             catch (McpException)
             {
-                // Reported below by omission; the main service restart succeeded.
+                leftStopped.Add(dependent);
             }
         }
 
-        controller.Refresh();
-        var message = runningDependents.Count == 0
-            ? $"Restarted '{controller.DisplayName}'."
-            : $"Restarted '{controller.DisplayName}' and restarted dependents: {string.Join(", ", restarted)}" +
-              (restarted.Count < runningDependents.Count ? $" (failed to restart: {string.Join(", ", runningDependents.Except(restarted))})" : string.Empty);
-        return Result(controller, previous, runningDependents, message);
+        var dependentNote = (restarted.Count > 0 ? $" Restarted dependents: {string.Join(", ", restarted)}." : string.Empty)
+                            + (leftStopped.Count > 0 ? $" Dependents that did not start again: {string.Join(", ", leftStopped)}." : string.Empty);
+        if (failure is not null)
+        {
+            throw new McpException(failure.Message + dependentNote);
+        }
+
+        if (leftStopped.Count > 0)
+        {
+            throw new McpException($"Restarted '{controller.DisplayName}', but not all of its dependents came back.{dependentNote}");
+        }
+
+        return Result(controller, previous, runningDependents, $"Restarted '{controller.DisplayName}'.{dependentNote}");
     }
 
     /// <summary>The service's start type as shown to people (with delayed/trigger flags) and as a settable choice (null for drivers).</summary>
@@ -210,24 +286,18 @@ public sealed class WindowsServiceManager(EventLogService events)
     public ServiceControlResult SetStartType(string nameOrDisplayName, ServiceStartChoice startType)
     {
         using var controller = Open(nameOrDisplayName);
-        var scValue = startType switch
-        {
-            ServiceStartChoice.Automatic => "auto",
-            ServiceStartChoice.AutomaticDelayed => "delayed-auto",
-            ServiceStartChoice.Manual => "demand",
-            _ => "disabled",
-        };
-
         var before = ListRowFor(controller.ServiceName)?.StartType ?? controller.StartType.ToString();
-        var (exitCode, output) = RunSc("config", controller.ServiceName, "start=", scValue);
-        if (exitCode != 0)
-        {
-            throw new McpException($"sc.exe config failed ({exitCode}): {output.Trim()}");
-        }
-
-        var after = ListRowFor(controller.ServiceName)?.StartType ?? scValue;
+        ServiceControlManager.SetStartType(controller.ServiceName, startType);
+        var after = ListRowFor(controller.ServiceName)?.StartType ?? ServiceStartTypes.Label(startType);
         return new ServiceControlResult(controller.ServiceName, controller.DisplayName, before, after, [], $"Start type changed from {before} to {after}.");
     }
+
+    internal static string? DescribeExitCode(uint exitCode, uint serviceSpecificExitCode) => exitCode switch
+    {
+        0 => null,
+        1066 => $"The service reported its own error code {serviceSpecificExitCode} (0x{serviceSpecificExitCode:X8}).",
+        _ => $"0x{exitCode:X8}: {new Win32Exception(unchecked((int)exitCode)).Message}",
+    };
 
     internal IReadOnlyList<ServiceEvent> RecentEvents(string displayName, TimeSpan window, int max)
     {
@@ -297,6 +367,102 @@ public sealed class WindowsServiceManager(EventLogService events)
         }
     }
 
+    /// <summary>Stops one service (never its dependents). False if it was already stopped.</summary>
+    private static bool StopOne(ServiceController controller, TimeSpan timeout)
+    {
+        controller.Refresh();
+        if (controller.Status == ServiceControllerStatus.Stopped)
+        {
+            return false;
+        }
+
+        if (controller.Status != ServiceControllerStatus.StopPending)
+        {
+            Control(controller, () => controller.Stop(stopDependentServices: false));
+        }
+
+        Wait(controller, ServiceControllerStatus.Stopped, timeout);
+        return true;
+    }
+
+    /// <summary>
+    /// Waits for Running, but fails as soon as the service falls back to Stopped (a crash during start)
+    /// instead of sitting out the whole timeout, and says why using the exit code and SCM events.
+    /// </summary>
+    private void WaitUntilRunning(ServiceController controller, TimeSpan timeout)
+    {
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            controller.Refresh();
+            switch (controller.Status)
+            {
+                case ServiceControllerStatus.Running:
+                    return;
+                case ServiceControllerStatus.Stopped:
+                    throw new McpException($"'{controller.DisplayName}' stopped again while starting.{WhyStopped(controller)}");
+            }
+
+            if (clock.Elapsed >= timeout)
+            {
+                throw new McpException($"'{controller.DisplayName}' did not reach Running within {timeout.TotalSeconds:0} s (now {controller.Status}). Check service_get for recent events.");
+            }
+
+            Thread.Sleep(250);
+        }
+    }
+
+    private string WhyStopped(ServiceController controller)
+    {
+        var why = new List<string>();
+        try
+        {
+            var status = ServiceControlManager.QueryStatus(controller.ServiceName);
+            if (DescribeExitCode(status.Win32ExitCode, status.ServiceSpecificExitCode) is { } meaning)
+            {
+                why.Add($" Exit code {meaning}");
+            }
+        }
+        catch (McpException)
+        {
+            // the events below are still worth showing
+        }
+
+        try
+        {
+            var recent = RecentEvents(controller.DisplayName, TimeSpan.FromMinutes(5), 3)
+                .Where(e => e.Level is "Error" or "Warning")
+                .Select(e => $" [{e.Time:HH:mm:ss} {e.EventId}] {e.Message}");
+            why.AddRange(recent);
+        }
+        catch (McpException)
+        {
+            // no event log access
+        }
+
+        return why.Count == 0 ? " Check service_get and the Application event log for the reason." : string.Concat(why);
+    }
+
+    /// <summary>Waits until the service leaves any pending state.</summary>
+    private static void Settle(ServiceController controller, TimeSpan timeout)
+    {
+        var clock = Stopwatch.StartNew();
+        while (controller.Status is ServiceControllerStatus.StartPending or ServiceControllerStatus.StopPending
+                   or ServiceControllerStatus.ContinuePending or ServiceControllerStatus.PausePending)
+        {
+            if (clock.Elapsed >= timeout)
+            {
+                throw new McpException($"'{controller.DisplayName}' is still {controller.Status} after {timeout.TotalSeconds:0} s. If it is hung, service_kill can end its process.");
+            }
+
+            Thread.Sleep(250);
+            controller.Refresh();
+        }
+    }
+
+    private static TimeSpan Remaining(TimeSpan timeout, Stopwatch clock) =>
+        timeout - clock.Elapsed is { } left && left > TimeSpan.FromSeconds(5) ? left : TimeSpan.FromSeconds(5);
+
     private static void Wait(ServiceController controller, ServiceControllerStatus status, TimeSpan timeout)
     {
         try
@@ -348,38 +514,12 @@ public sealed class WindowsServiceManager(EventLogService events)
     {
         try
         {
-            using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{name}");
-            return RecoveryParser.Parse(key?.GetValue("FailureActions") as byte[]);
+            return RecoveryOptions.From(ServiceControlManager.QueryFailureActions(name));
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+        catch (McpException)
         {
             return null;
         }
-    }
-
-    private static (int ExitCode, string Output) RunSc(params string[] arguments)
-    {
-        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sc.exe"))
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        foreach (var argument in arguments)
-        {
-            info.ArgumentList.Add(argument);
-        }
-
-        using var process = Process.Start(info) ?? throw new McpException("Could not start sc.exe.");
-        var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
-        if (!process.WaitForExit(30_000))
-        {
-            process.Kill();
-            throw new McpException("sc.exe did not finish within 30 s.");
-        }
-
-        return (process.ExitCode, output);
     }
 
     internal static string WmiEscape(string value) => value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal);

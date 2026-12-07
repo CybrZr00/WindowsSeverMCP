@@ -62,7 +62,10 @@ public sealed class IisManager(ServerMcpHostInfo host, CertificateStoreReader ce
         }
         catch (COMException ex) when (ex.HResult == ServiceNotStarted)
         {
-            throw new McpException("The IIS service (W3SVC/WAS) is not running, so sites and app pools cannot be controlled. Check services_list for W3SVC and WAS.");
+            // 0x80070426 also comes back for a stopped site or pool, so only blame W3SVC when it really is down.
+            throw new McpException(WebServiceRunning()
+                ? $"IIS says the site or app pool is not started (0x{ex.HResult:X8}): {ex.Message.Trim()}"
+                : "The IIS service (W3SVC/WAS) is not running, so sites and app pools cannot be controlled. Check services_list for W3SVC and WAS.");
         }
         catch (COMException ex)
         {
@@ -135,8 +138,44 @@ public sealed class IisManager(ServerMcpHostInfo host, CertificateStoreReader ce
             throw new McpException($"Refusing to stop site '{site.Name}': it hosts this MCP server.");
         }
 
-        var state = start ? site.Start() : site.Stop();
-        return new IisControlResult(site.Name, previous, state.ToString(), $"{(start ? "Started" : "Stopped")} site '{site.Name}'.");
+        // The tools are idempotent: asking for the state a site is already in is a no-op, not a COM error.
+        var wanted = start ? nameof(ObjectState.Started) : nameof(ObjectState.Stopped);
+        string state;
+        string message;
+        if (previous == wanted)
+        {
+            state = previous;
+            message = $"Site '{site.Name}' is already {wanted.ToLowerInvariant()}.";
+        }
+        else
+        {
+            try
+            {
+                state = (start ? site.Start() : site.Stop()).ToString();
+            }
+            catch (COMException ex) when (start && ex.HResult == unchecked((int)0x80070020))
+            {
+                throw new McpException($"Site '{site.Name}' could not start: another site or program is already listening on one of its bindings ({string.Join(", ", site.Bindings.Select(b => b.BindingInformation))}).");
+            }
+
+            message = $"{(start ? "Started" : "Stopped")} site '{site.Name}'.";
+        }
+
+        if (start)
+        {
+            // A started site whose pool is stopped answers every request with 503.
+            var stoppedPools = site.Applications
+                .Select(a => a.ApplicationPoolName)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(p => manager.ApplicationPools[p] is { } pool && SafeState(() => pool.State) == nameof(ObjectState.Stopped))
+                .ToList();
+            if (stoppedPools.Count > 0)
+            {
+                message += $" Warning: its app pool {string.Join(", ", stoppedPools.Select(p => $"'{p}'"))} is stopped, so it will answer 503 until the pool is started (iis_app_pool_start).";
+            }
+        }
+
+        return new IisControlResult(site.Name, previous, state, message);
     });
 
     public IisControlResult AppPoolControl(string name, string action) => Use(manager =>
@@ -150,6 +189,17 @@ public sealed class IisManager(ServerMcpHostInfo host, CertificateStoreReader ce
             throw new McpException($"Refusing to {action} app pool '{pool.Name}': it hosts this MCP server, and the request would be cut off.");
         }
 
+        switch (action, previous)
+        {
+            case ("start", nameof(ObjectState.Started) or nameof(ObjectState.Starting)):
+                return new IisControlResult(pool.Name, previous, previous, $"App pool '{pool.Name}' is already {previous.ToLowerInvariant()}.");
+            case ("stop", nameof(ObjectState.Stopped) or nameof(ObjectState.Stopping)):
+                return new IisControlResult(pool.Name, previous, previous, $"App pool '{pool.Name}' is already {previous.ToLowerInvariant()}.");
+            case ("recycle", not nameof(ObjectState.Started)):
+                // MWA throws 0x80070426 here, which reads like "W3SVC is not running".
+                throw new McpException($"App pool '{pool.Name}' is {previous.ToLowerInvariant()}, so there is nothing to recycle. Start it with iis_app_pool_start.");
+        }
+
         var state = action switch
         {
             "start" => pool.Start(),
@@ -161,6 +211,43 @@ public sealed class IisManager(ServerMcpHostInfo host, CertificateStoreReader ce
         var verb = action switch { "start" => "Started", "stop" => "Stopped", _ => "Recycled" };
         return new IisControlResult(pool.Name, previous, state.ToString(), $"{verb} app pool '{pool.Name}'.");
     });
+
+    /// <summary>Recycles a pool after a configuration change, unless it is this MCP's own pool or not running.</summary>
+    internal string RecycleAfterChange(string poolName)
+    {
+        if (IsOwnPool(poolName))
+        {
+            return $"App pool '{poolName}' hosts this MCP, so it was not recycled; IIS picks up the change on its next recycle.";
+        }
+
+        var result = AppPoolControl(poolName, "recycle");
+        return result.Message;
+    }
+
+    /// <summary>The app pool's IIS 10 environmentVariables (raw values: mask before showing them).</summary>
+    public IReadOnlyDictionary<string, string> PoolEnvironmentVariables(string poolName) => Use(manager =>
+        manager.ApplicationPools[poolName] is { } pool ? PoolEnvironmentVariables(pool) : new Dictionary<string, string>());
+
+    internal static Dictionary<string, string> PoolEnvironmentVariables(ApplicationPool pool)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var item in pool.GetCollection("environmentVariables"))
+            {
+                if (item.GetAttributeValue("name") is string name && !string.IsNullOrEmpty(name))
+                {
+                    result[name] = item.GetAttributeValue("value") as string ?? string.Empty;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is COMException or ArgumentException or InvalidOperationException)
+        {
+            // Before IIS 10 the schema has no environmentVariables collection.
+        }
+
+        return result;
+    }
 
     internal static Site FindSite(ServerManager manager, string name) =>
         manager.Sites.FirstOrDefault(s => s.Name.Equals(name?.Trim(), StringComparison.OrdinalIgnoreCase))
@@ -293,6 +380,19 @@ public sealed class IisManager(ServerMcpHostInfo host, CertificateStoreReader ce
         {
             // Request Monitor (Web-Request-Monitor) not installed, or the worker exited.
             return [];
+        }
+    }
+
+    private static bool WebServiceRunning()
+    {
+        try
+        {
+            using var w3svc = new System.ServiceProcess.ServiceController("W3SVC");
+            return w3svc.Status == System.ServiceProcess.ServiceControllerStatus.Running;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
         }
     }
 

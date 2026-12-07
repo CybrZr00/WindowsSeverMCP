@@ -134,7 +134,7 @@ public sealed class SqlTools(
     }
 
     [McpServerTool(Name = "sql_execute", Title = "Run SQL that changes data", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
-    [Description("Runs T-SQL that changes data or schema (INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER, DROP, EXEC, …). Always needs the user's approval: first it does a dry run inside a transaction that is rolled back and shows the user the SQL and the rows affected. After approval the identical call runs inside a transaction and commits only if the row counts still match the dry run. Stored procedures, dynamic SQL and OPENQUERY/OPENROWSET are never dry-run (a rollback cannot undo what they may do): the user approves the SQL text and it runs once. DELETE, DROP, TRUNCATE, ALTER, dynamic SQL and UPDATE without WHERE are classed Destructive. Do not include BEGIN/COMMIT/ROLLBACK: the transaction is managed for you.")]
+    [Description("Runs T-SQL that changes data or schema (INSERT, UPDATE, DELETE, MERGE, CREATE, ALTER, DROP, EXEC and so on). Always needs the user's approval: first it does a dry run inside a transaction that is rolled back and shows the user the SQL and the rows affected. After approval the identical call runs inside a transaction and commits only if the row counts still match the dry run. Stored procedures, dynamic SQL and OPENQUERY/OPENROWSET are never dry-run (a rollback cannot undo what they may do): the user approves the SQL text and it runs once. DELETE, DROP, TRUNCATE, ALTER, dynamic SQL and UPDATE without WHERE are classed Destructive. Do not include BEGIN/COMMIT/ROLLBACK: the transaction is managed for you.")]
     [RiskTier(RiskTier.Write)]
     [DynamicTier(typeof(SqlClassifier.TierResolver))]
     [ApprovalPreview]

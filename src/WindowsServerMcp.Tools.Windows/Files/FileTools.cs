@@ -209,7 +209,7 @@ public sealed partial class FileTools(
                         continue;
                     }
 
-                    results.Add(new SearchMatch(file, lineNumber, shown.Length > 400 ? shown[..400] + "…" : shown));
+                    results.Add(new SearchMatch(file, lineNumber, shown.Length > 400 ? shown[..400] + "..." : shown));
                     if (results.Count >= maxMatches)
                     {
                         truncated = true;
@@ -371,6 +371,7 @@ public sealed partial class FileTools(
         }
 
         Validate(target.RealPath, after);
+        TextFileCodec.EnsureEncodable(after, encoding); // before the preview, so nobody approves a write that would fail
         var precondition = before?.Sha256 ?? "absent";
         var note = Note(target.RealPath);
         var summary = $"{description ?? (before is null ? "New file" : "Change")} (+{diff.Added} / -{diff.Removed} lines in {target.Path}).{(note is null ? string.Empty : " " + note)}";

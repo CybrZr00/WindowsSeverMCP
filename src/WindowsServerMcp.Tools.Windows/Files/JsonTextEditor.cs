@@ -215,11 +215,19 @@ public static class JsonTextEditor
                 : Splice(bytes, lastValueEnd, lastValueEnd, $",{newLine}{indent}{property}");
         }
 
-        // Empty object: open it up onto its own lines.
+        // No properties yet: open the object up onto its own lines.
         var parentIndent = IndentOfLine(bytes, missing.ObjectStart);
         var childIndent = parentIndent + unit;
-        var body = $"{newLine}{childIndent}{name}: {Format(value, childIndent, unit, newLine)}{newLine}{parentIndent}";
-        return Splice(bytes, missing.ObjectStart + 1, missing.ObjectEnd, body);
+        var entry = $"{newLine}{childIndent}{name}: {Format(value, childIndent, unit, newLine)}{newLine}{parentIndent}";
+
+        // An object holding only comments keeps them: insert after the last one, replacing only the whitespace before '}'.
+        var contentEnd = missing.ObjectEnd;
+        while (contentEnd > missing.ObjectStart + 1 && bytes[contentEnd - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+        {
+            contentEnd--;
+        }
+
+        return Splice(bytes, contentEnd, missing.ObjectEnd, entry);
     }
 
     private static void Verify(string edited, IReadOnlyList<string> segments, JsonNode? expected)

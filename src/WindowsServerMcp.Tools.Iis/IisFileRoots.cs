@@ -61,13 +61,13 @@ public sealed record EffectiveAppSettings(
 public sealed class IisAppSettingsTools(IisManager iis, FileAccessPolicy policy)
 {
     [McpServerTool(Name = "appsettings_effective", Title = "Effective app settings", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("The settings an ASP.NET Core app in IIS actually runs with, as flat config keys (Logging:LogLevel:Default) with the source that won: appsettings.json, then appsettings.{Environment}.json (environment from web.config, else Production), then web.config environment variables. Secrets are masked.")]
+    [Description("The settings an ASP.NET Core app in IIS actually runs with, as flat config keys (Logging:LogLevel:Default) with the source that won: appsettings.json, then appsettings.{Environment}.json, then environment variables (machine, then the app pool's, then web.config's). The environment name comes from ASPNETCORE_ENVIRONMENT/DOTNET_ENVIRONMENT at those same levels, else Production. Secrets are masked.")]
     [RiskTier(RiskTier.Read)]
     public EffectiveAppSettings Effective(
         [Description("IIS site name.")] string site,
         [Description("Application path within the site (default '/').")] string application = "/",
         [Description("Only keys starting with this prefix, e.g. ConnectionStrings or Logging.")] string? prefix = null,
-        [Description("Override the environment name instead of reading it from web.config.")] string? environment = null)
+        [Description("Override the environment name instead of working it out.")] string? environment = null)
     {
         var detail = iis.GetSite(site);
         var app = detail.Applications.FirstOrDefault(a => a.Path.Equals(application, StringComparison.OrdinalIgnoreCase))
@@ -77,11 +77,12 @@ public sealed class IisAppSettingsTools(IisManager iis, FileAccessPolicy policy)
             throw new McpException($"Application '{application}' has no physical path.");
         }
 
-        var variables = app.AspNetCore?.EnvironmentVariables ?? new Dictionary<string, string>();
-        var (envName, envSource) = environment is { Length: > 0 } given ? (given, "the environment argument")
-            : variables.TryGetValue("ASPNETCORE_ENVIRONMENT", out var aspnet) ? (aspnet, "web.config ASPNETCORE_ENVIRONMENT")
-            : variables.TryGetValue("DOTNET_ENVIRONMENT", out var dotnet) ? (dotnet, "web.config DOTNET_ENVIRONMENT")
-            : ("Production", "default (no ASPNETCORE_ENVIRONMENT in web.config)");
+        var processEnvironment = AspNetCoreEnvironment.Resolve(
+            app.AspNetCore?.EnvironmentVariables ?? new Dictionary<string, string>(),
+            iis.PoolEnvironmentVariables(app.AppPool),
+            AspNetCoreEnvironment.MachineVariables(),
+            app.AppPool);
+        var (envName, envSource) = environment is { Length: > 0 } given ? (given, "the environment argument") : (processEnvironment.Name, processEnvironment.Source);
 
         var settings = new Dictionary<string, (string Value, string Source)>(StringComparer.OrdinalIgnoreCase);
         var sources = new List<string>();
@@ -121,15 +122,22 @@ public sealed class IisAppSettingsTools(IisManager iis, FileAccessPolicy policy)
             }
         }
 
-        foreach (var (name, value) in variables)
+        // Environment variables override the JSON files. Every web.config and app pool variable was set for the app,
+        // so all of those are listed; machine variables only when they look like settings.
+        var jsonKeys = new HashSet<string>(settings.Keys, StringComparer.OrdinalIgnoreCase);
+        var levels = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (name, variable) in processEnvironment.Variables)
         {
-            settings[name.Replace("__", ":", StringComparison.Ordinal)] = (value, "web.config environment variable");
+            var key = AspNetCoreEnvironment.ToConfigKey(name);
+            if (variable.Source != AspNetCoreEnvironment.MachineSource || AspNetCoreEnvironment.IsSettingOverride(name, jsonKeys) || jsonKeys.Contains(key))
+            {
+                var source = variable.Source == AspNetCoreEnvironment.PoolSource ? $"app pool '{app.AppPool}' environment variable" : variable.Source;
+                settings[key] = (variable.Value, source);
+                levels.Add(source);
+            }
         }
 
-        if (variables.Count > 0)
-        {
-            sources.Add("web.config <aspNetCore><environmentVariables>");
-        }
+        sources.AddRange(levels.Order(StringComparer.Ordinal));
 
         var list = settings
             .Where(s => prefix is null || s.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
@@ -138,7 +146,8 @@ public sealed class IisAppSettingsTools(IisManager iis, FileAccessPolicy policy)
             .ToList();
 
         return new EffectiveAppSettings(detail.Site.Name, app.Path, app.PhysicalPath, envName, envSource, sources, list.Count, list,
-            "Machine-level environment variables, command-line arguments and user secrets can also override these; they are not shown.");
+            "Machine environment variables are listed only when they are hierarchical (A__B) or match a key from the JSON files. Command-line arguments, " +
+            "user secrets, the pool identity's own user variables and anything the app adds in code are not shown.");
     }
 
     /// <summary>Flattens JSON the way Microsoft.Extensions.Configuration does: objects by key, arrays by index.</summary>

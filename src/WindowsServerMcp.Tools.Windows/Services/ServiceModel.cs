@@ -56,7 +56,35 @@ public sealed record ServiceDependency(string Name, string DisplayName, string S
 
 public sealed record RecoveryAction(string Action, int DelaySeconds);
 
-public sealed record RecoveryOptions(int ResetFailCountAfterSeconds, IReadOnlyList<RecoveryAction> Actions);
+/// <param name="ResetFailCountAfterSeconds">Seconds without a failure before the count resets; null means never.</param>
+/// <param name="OnNonCrashFailures">Also act when the service stops itself with an error code, not only when it crashes.</param>
+public sealed record RecoveryOptions(
+    int? ResetFailCountAfterSeconds,
+    IReadOnlyList<RecoveryAction> Actions,
+    string? Command,
+    string? RebootMessage,
+    bool OnNonCrashFailures)
+{
+    public static string Describe(RecoveryActionType type) => type switch
+    {
+        RecoveryActionType.None => "none",
+        RecoveryActionType.Restart => "restart service",
+        RecoveryActionType.Reboot => "reboot computer",
+        RecoveryActionType.RunCommand => "run command",
+        _ => $"unknown ({(int)type})",
+    };
+
+    /// <summary>The SCM's failure actions in the shape the tools report, or null when nothing is configured.</summary>
+    public static RecoveryOptions? From(FailureActionsConfig config) =>
+        config.Actions.Count == 0 && config.Command is null && config.RebootMessage is null
+            ? null
+            : new RecoveryOptions(
+                config.ResetPeriod is { } reset ? (int)Math.Min(int.MaxValue, reset.TotalSeconds) : null,
+                config.Actions.Select(a => new RecoveryAction(Describe(a.Type), (int)a.Delay.TotalSeconds)).ToList(),
+                config.Command,
+                config.RebootMessage,
+                config.OnNonCrashFailures);
+}
 
 public sealed record ServiceEvent(DateTimeOffset Time, int EventId, string Level, string Message);
 
@@ -69,8 +97,9 @@ public sealed record ServiceDetail(
     int? ProcessId,
     string? BinaryPath,
     string? Description,
-    int ExitCode,
-    int ServiceSpecificExitCode,
+    uint ExitCode,
+    uint ServiceSpecificExitCode,
+    string? ExitCodeMeaning,
     bool CanStop,
     IReadOnlyList<ServiceDependency> DependsOn,
     IReadOnlyList<ServiceDependency> Dependents,
