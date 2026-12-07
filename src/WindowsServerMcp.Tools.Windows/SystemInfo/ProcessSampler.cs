@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Management;
-using System.Text.RegularExpressions;
 
 namespace WindowsServerMcp.Tools.Windows.SystemInfo;
 
@@ -86,7 +85,7 @@ public static partial class ProcessSampler
             {
                 using (item)
                 {
-                    if (item["CommandLine"] is string commandLine && ParseAppPool(commandLine) is { } pool)
+                    if (item["CommandLine"] is string commandLine && IisWorkerProcess.AppPool(commandLine) is { } pool)
                     {
                         result[Convert.ToInt32(item["ProcessId"])] = pool;
                     }
@@ -99,12 +98,6 @@ public static partial class ProcessSampler
         }
 
         return result;
-    }
-
-    public static string? ParseAppPool(string commandLine)
-    {
-        var match = AppPoolArgument().Match(commandLine);
-        return match.Success ? match.Groups["pool"].Value : null;
     }
 
     private static TimeSpan? TryCpuTime(Process process)
@@ -130,7 +123,4 @@ public static partial class ProcessSampler
             return null;
         }
     }
-
-    [GeneratedRegex("""-ap\s+"(?<pool>[^"]+)"|-ap\s+(?<pool>\S+)""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex AppPoolArgument();
 }

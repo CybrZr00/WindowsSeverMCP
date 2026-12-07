@@ -113,7 +113,52 @@ public sealed class ServiceParsingTests
     [InlineData("w3wp.exe -ap Plain -h x", "Plain")]
     [InlineData("w3wp.exe -h x", null)]
     public void App_pool_is_read_from_the_w3wp_command_line(string commandLine, string? expected) =>
-        Assert.Equal(expected, ProcessSampler.ParseAppPool(commandLine));
+        Assert.Equal(expected, IisWorkerProcess.AppPool(commandLine));
+
+    [Fact]
+    public void A_windows_service_is_never_taken_for_iis()
+    {
+        var (mode, pool) = IisWorkerProcess.Detect(true, "SomePool", @"C:\Windows\System32\inetsrv\w3wp.exe", () => """w3wp.exe -ap "SomePool" """);
+        Assert.Equal(HostingMode.WindowsService, mode);
+        Assert.Null(pool);
+    }
+
+    [Fact]
+    public void App_pool_variable_means_iis()
+    {
+        var (mode, pool) = IisWorkerProcess.Detect(false, "WindowsServerMcp", @"C:\Program Files\dotnet\dotnet.exe", () => throw new InvalidOperationException("not read"));
+        Assert.Equal(HostingMode.Iis, mode);
+        Assert.Equal("WindowsServerMcp", pool);
+    }
+
+    [Fact]
+    public void W3wp_without_the_variable_is_iis_with_the_pool_from_its_command_line()
+    {
+        // What Server 2016 gives an in-process app: no APP_POOL_ID, but the worker's own command line.
+        var (mode, pool) = IisWorkerProcess.Detect(
+            false,
+            null,
+            @"c:\windows\system32\inetsrv\w3wp.exe",
+            () => """c:\windows\system32\inetsrv\w3wp.exe -ap "WindowsServerMcp" -a \\.\pipe\iisipm1 -h "C:\inetpub\temp\apppools\WindowsServerMcp\WindowsServerMcp.config" -w "" -m 0""");
+        Assert.Equal(HostingMode.Iis, mode);
+        Assert.Equal("WindowsServerMcp", pool);
+    }
+
+    [Fact]
+    public void W3wp_with_no_pool_argument_is_still_iis()
+    {
+        var (mode, pool) = IisWorkerProcess.Detect(false, "", @"C:\Windows\SysWOW64\inetsrv\W3WP.EXE", () => null);
+        Assert.Equal(HostingMode.Iis, mode);
+        Assert.Null(pool);
+    }
+
+    [Fact]
+    public void Anything_else_is_a_console_run()
+    {
+        var (mode, pool) = IisWorkerProcess.Detect(false, null, @"C:\inetpub\WindowsServerMcp\WindowsServerMcp.Host.exe", () => throw new InvalidOperationException("not read"));
+        Assert.Equal(HostingMode.Console, mode);
+        Assert.Null(pool);
+    }
 
     [Theory]
     [InlineData("svc", "svc")]
