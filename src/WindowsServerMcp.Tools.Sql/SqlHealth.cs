@@ -134,10 +134,15 @@ public sealed class SqlHealthChecker(SqlConnectionRegistry connections, IOptions
 
     private static async Task<int> FailedJobsAsync(SqlConnection sql, string name, List<HealthIssue> issues, CancellationToken cancellationToken)
     {
+        // run_date is yyyyMMdd and run_time HHmmss, as ints. Converted inline rather than with msdb.dbo.agent_datetime,
+        // which needs EXECUTE in msdb that db_datareader does not give.
         await using var command = new SqlCommand("""
-            SELECT j.name, COUNT(*), MAX(msdb.dbo.agent_datetime(h.run_date, h.run_time))
-            FROM msdb.dbo.sysjobhistory h JOIN msdb.dbo.sysjobs j ON j.job_id = h.job_id
-            WHERE h.step_id = 0 AND h.run_status = 0 AND msdb.dbo.agent_datetime(h.run_date, h.run_time) > DATEADD(hour, -24, GETDATE())
+            SELECT j.name, COUNT(*), MAX(t.run_at)
+            FROM msdb.dbo.sysjobhistory h
+            JOIN msdb.dbo.sysjobs j ON j.job_id = h.job_id
+            CROSS APPLY (SELECT DATEADD(second, h.run_time / 10000 * 3600 + h.run_time / 100 % 100 * 60 + h.run_time % 100,
+                                        TRY_CONVERT(datetime, CONVERT(char(8), h.run_date), 112)) AS run_at) t
+            WHERE h.step_id = 0 AND h.run_status = 0 AND t.run_at > DATEADD(hour, -24, GETDATE())
             GROUP BY j.name;
             """, sql);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

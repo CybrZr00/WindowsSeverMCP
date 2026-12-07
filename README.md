@@ -278,16 +278,20 @@ If the servers use a private CA, set `NODE_EXTRA_CA_CERTS` on the client so Clau
 ### SQL Server connections
 
 Local SQL Server instances are found automatically, as read-only connections named `local` or
-`local-<instance>`. They use Windows authentication as the app pool account. To give that account
-access, run this in SSMS:
+`local-<instance>`. They use Windows authentication as the app pool account, which the installer
+creates as the local user `<SERVER>\svc-servermcp` (not an `IIS APPPOOL\...` name). Give it read
+access only; it doesn't need any server role. In SSMS:
 
 ```sql
 CREATE LOGIN [WEB01\svc-servermcp] FROM WINDOWS;
-GRANT VIEW SERVER STATE TO [WEB01\svc-servermcp];
+GRANT VIEW SERVER STATE TO [WEB01\svc-servermcp];    -- blocking and long-running requests
+GRANT VIEW ANY DEFINITION TO [WEB01\svc-servermcp];  -- database file sizes (metadata, not data)
+USE msdb;                                            -- backup and Agent job history
+CREATE USER [WEB01\svc-servermcp] FOR LOGIN [WEB01\svc-servermcp];
+ALTER ROLE db_datareader ADD MEMBER [WEB01\svc-servermcp];
 ```
 
-Then map the login into each database it should read, and into msdb for backup and Agent job
-history (`db_datareader`).
+Then map the login into each database it should read, with `db_datareader`.
 
 To allow writes, or to use a SQL login, configure the connection in `appsettings.Production.json`.
 Connection strings with passwords are refused in config. Store them as a secret instead:
