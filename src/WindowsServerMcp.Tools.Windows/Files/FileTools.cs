@@ -360,8 +360,12 @@ public sealed partial class FileTools(
         return Apply(target, before, restored, encoding, bomLength > 0, $"Restore {target.Path} from backup {backupId} ({info.Created.ToLocalTime():g})", "restored");
     }
 
-    /// <summary>Shared tail of every text write: diff, validate, preview, precondition, backup, atomic write.</summary>
-    internal FileChangeResult Apply(ResolvedPath target, TextFile? before, string after, Encoding encoding, bool bom, string title, string verb, string? description = null)
+    /// <summary>
+    /// Shared tail of every text write: diff, validate, preview, precondition, backup, atomic write. Other tool
+    /// sets (appsettings, web.config) use it so every file change gets the same approval and safety net.
+    /// Returns <see cref="FileChangeResult.Previewed"/> when it only captured a preview.
+    /// </summary>
+    public FileChangeResult Apply(ResolvedPath target, TextFile? before, string after, Encoding encoding, bool bom, string title, string verb, string? description = null)
     {
         var name = Path.GetFileName(target.RealPath);
         var diff = LineDiff.Unified(before?.Text ?? string.Empty, after, name);

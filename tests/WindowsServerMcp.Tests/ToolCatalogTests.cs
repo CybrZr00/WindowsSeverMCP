@@ -84,6 +84,23 @@ public sealed class ToolCatalogTests
         }
     }
 
+    [Theory]
+    [InlineData("config_edit_json", RiskTier.Write, true)]
+    [InlineData("appsettings_set", RiskTier.Write, true)]
+    [InlineData("iis_app_pool_set", RiskTier.Write, true)]
+    [InlineData("iis_site_binding_add", RiskTier.Write, true)]
+    [InlineData("iis_site_binding_remove", RiskTier.Destructive, true)]
+    [InlineData("iis_site_binding_set_certificate", RiskTier.Write, true)]
+    [InlineData("iis_aspnetcore_set", RiskTier.Write, true)]
+    [InlineData("iis_app_offline", RiskTier.Operate, false)]
+    [InlineData("iis_httperr_log", RiskTier.Read, false)]
+    public void Configuration_tools_have_their_planned_tier(string toolName, RiskTier tier, bool previews)
+    {
+        var (method, _) = Find(toolName);
+        Assert.Equal(tier, method.GetCustomAttribute<RiskTierAttribute>()!.Tier);
+        Assert.Equal(previews, method.GetCustomAttribute<WindowsServerMcp.Core.Approvals.ApprovalPreviewAttribute>() is not null);
+    }
+
     [Fact]
     public void Tool_names_are_unique() =>
         Assert.Equal(Tools().Count(), Tools().Select(t => t.Attribute.Name ?? t.Method.Name).Distinct().Count());

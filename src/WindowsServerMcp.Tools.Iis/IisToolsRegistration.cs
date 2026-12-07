@@ -11,6 +11,7 @@ public static class IisToolsRegistration
     {
         services.AddSingleton<IisManager>();
         services.AddSingleton<IisLogReader>();
+        services.AddSingleton<AppPoolTierResolver>(); // iis_app_pool_set: identity LocalSystem is Destructive
         services.AddSingleton<IHealthContributor, IisHealthContributor>();
         services.AddSingleton<WindowsServerMcp.Core.Configuration.IFileRootProvider, IisFileRootProvider>();
         return services;

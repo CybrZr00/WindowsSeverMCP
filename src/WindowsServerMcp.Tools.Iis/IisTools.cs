@@ -23,7 +23,7 @@ public sealed class IisTools(IisManager iis, IisLogReader logs)
     public IisSiteDetail GetSite([Description("Site name (or numeric site ID).")] string site) => iis.GetSite(site);
 
     [McpServerTool(Name = "iis_app_pools_list", Title = "List IIS app pools", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Every IIS application pool: state, .NET runtime, pipeline, identity, start mode, idle timeout, periodic recycle, rapid-fail protection, running worker processes, and which sites/applications use it.")]
+    [Description("Every IIS application pool: state, .NET runtime, pipeline, identity, start mode, idle timeout and action, periodic and scheduled recycles, memory limit, queue length, environment variables (secrets masked), rapid-fail protection, running worker processes, and which sites/applications use it.")]
     [RiskTier(RiskTier.Read)]
     public IReadOnlyList<IisAppPoolInfo> ListAppPools() => iis.ListAppPools();
 
