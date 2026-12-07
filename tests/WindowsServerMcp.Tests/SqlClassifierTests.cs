@@ -46,6 +46,35 @@ public sealed class SqlClassifierTests
         Assert.Equal(expected == RiskTier.Read, classification.IsReadOnly);
     }
 
+    [Theory]
+    [InlineData("UPDATE dbo.Orders SET Status = 'x' WHERE Id = 1", true)]
+    [InlineData("INSERT INTO dbo.Orders (Status) VALUES ('x')", true)]
+    [InlineData("DELETE FROM dbo.Orders WHERE Id = 1", true)]
+    [InlineData("EXEC dbo.usp_Archive @days = 30", false)] // a procedure can send mail, call out or commit on its own
+    [InlineData("EXEC xp_cmdshell 'dir'", false)]
+    [InlineData("EXEC ('DELETE FROM dbo.Orders WHERE Id = 1')", false)]
+    [InlineData("EXEC sp_executesql N'SELECT 1'", false)]
+    [InlineData("INSERT INTO dbo.T (A) EXEC dbo.usp_Get", false)]
+    [InlineData("UPDATE dbo.T SET A = 1 WHERE Id = 1; EXEC dbo.usp_Notify", false)] // one unsafe statement spoils the batch
+    [InlineData("SELECT * FROM OPENQUERY(Remote, 'DELETE FROM x')", false)]
+    [InlineData("INSERT INTO dbo.T (A) SELECT A FROM OPENROWSET('SQLNCLI', 'Server=x;Trusted_Connection=yes', 'SELECT 1 AS A')", false)]
+    [InlineData("IF EXISTS (SELECT 1 FROM OPENQUERY(Remote, 'SELECT 1')) UPDATE dbo.T SET A = 1 WHERE Id = 1", false)]
+    public void Only_batches_a_rollback_can_undo_are_dry_run(string sql, bool expected)
+    {
+        var classification = SqlClassifier.Classify(sql);
+
+        Assert.Equal(expected, classification.IsDryRunSafe);
+    }
+
+    [Fact]
+    public void Remote_access_is_destructive_even_inside_a_select()
+    {
+        var classification = SqlClassifier.Classify("SELECT * FROM OPENQUERY(Remote, 'SELECT 1')");
+
+        Assert.Equal(RiskTier.Destructive, classification.Tier);
+        Assert.False(classification.IsReadOnly);
+    }
+
     [Fact]
     public void Missing_where_clauses_carry_a_warning()
     {

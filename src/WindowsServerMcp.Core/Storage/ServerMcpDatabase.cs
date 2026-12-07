@@ -92,7 +92,9 @@ public sealed class ServerMcpDatabase
     ];
 
     private readonly string _connectionString;
-    private readonly Lazy<bool> _migrated;
+    // Not a Lazy<T>: that would cache a failed migration (a locked file, a full disk) until the app pool recycles.
+    private readonly Lock _migrationGate = new();
+    private volatile bool _migrated;
 
     public ServerMcpDatabase(ServerMcpHostInfo host)
         : this(System.IO.Path.Combine(host.DataDirectory, FileName))
@@ -109,14 +111,13 @@ public sealed class ServerMcpDatabase
             Pooling = true,
             DefaultTimeout = 30,
         }.ToString();
-        _migrated = new Lazy<bool>(Migrate, LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     public string Path { get; }
 
     public SqliteConnection Open()
     {
-        _ = _migrated.Value;
+        EnsureMigrated();
         return OpenRaw();
     }
 
@@ -137,6 +138,22 @@ public sealed class ServerMcpDatabase
         pragma.CommandText = "PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;";
         pragma.ExecuteNonQuery();
         return connection;
+    }
+
+    private void EnsureMigrated()
+    {
+        if (_migrated)
+        {
+            return;
+        }
+
+        lock (_migrationGate)
+        {
+            if (!_migrated)
+            {
+                _migrated = Migrate();
+            }
+        }
     }
 
     private bool Migrate()

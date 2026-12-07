@@ -10,7 +10,18 @@ internal static class ServerInstructions
         automatic services that are not running, low disk space, pending reboots, recent Error/Critical
         events and, where IIS is installed, stopped sites and app pools. Then drill down with the services_*,
         eventlog_* and iis_* tools. For configuration, use config_read, appsettings_effective and fs_* (secrets
-        are masked). For SQL Server, start with sql_connections_list; read with sql_query (SELECT only) and
+        are masked).
+
+        To change configuration, prefer the dedicated tools over fs_replace_text, fs_write and powershell_run:
+        appsettings_set for a site's appsettings by key (it edits the file that wins and warns about
+        environment-variable overrides), config_edit_json for other JSON files, iis_app_pool_set,
+        iis_aspnetcore_set and the iis_site_binding_* tools for IIS, and service_set_config,
+        service_set_recovery and service_set_start_type for services. Batch several keys or settings into one
+        call so the user approves once. For accounts, pass passwordSecret with the name of a stored secret
+        (secrets_list); never ask the user for a password. If a service is stuck starting or stopping,
+        service_kill ends its process.
+
+        For SQL Server, start with sql_connections_list; read with sql_query (SELECT only) and
         change data with sql_execute (approval, dry run with row counts, no BEGIN/COMMIT in the batch).
 
         Prefer a dedicated tool (scheduled_tasks_*, firewall_*, network_connections, net_port_test, net_http_check,

@@ -147,6 +147,65 @@ public sealed partial class FileAccessPolicy(
     public bool IsDeniedName(string fileName) =>
         options.CurrentValue.Files.DeniedPatterns.Any(p => FileSystemName.MatchesSimpleExpression(p, fileName, ignoreCase: true));
 
+    /// <summary>The real paths of this MCP's install folder and data directory.</summary>
+    public IReadOnlyList<string> OwnFolders() =>
+        [.. new[] { host.ContentRoot, host.DataDirectory }.Select(own => Trim(RealPathOrSelf(System.IO.Path.GetFullPath(own))))];
+
+    /// <summary>
+    /// Entries under a folder <see cref="Resolve"/> allowed, without leaving the policy while recursing: this
+    /// MCP's own folders are skipped and never entered, junctions and symlinked folders are listed but not
+    /// entered, and denied file names are skipped. With <paramref name="filesOnly"/>, linked files (which could
+    /// point anywhere) are skipped too, since their content would be read.
+    /// </summary>
+    public IEnumerable<FileSystemInfo> Enumerate(ResolvedPath folder, string? pattern, bool recursive, bool filesOnly)
+    {
+        var own = OwnFolders();
+        var denied = options.CurrentValue.Files.DeniedPatterns.ToArray();
+        var match = string.IsNullOrWhiteSpace(pattern) ? "*" : pattern;
+        var enumeration = new EnumerationOptions { RecurseSubdirectories = recursive, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.System };
+
+        bool IsOwn(string fullPath)
+        {
+            foreach (var folder in own)
+            {
+                if (IsUnder(fullPath, folder))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return new FileSystemEnumerable<FileSystemInfo>(folder.RealPath, (ref FileSystemEntry entry) => entry.ToFileSystemInfo(), enumeration)
+        {
+            ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+            {
+                var isLink = (entry.Attributes & FileAttributes.ReparsePoint) != 0;
+                if ((filesOnly && (entry.IsDirectory || isLink)) || IsOwn(entry.ToFullPath()))
+                {
+                    return false;
+                }
+
+                var name = entry.FileName;
+                if (!entry.IsDirectory)
+                {
+                    foreach (var deniedPattern in denied)
+                    {
+                        if (FileSystemName.MatchesSimpleExpression(deniedPattern, name, ignoreCase: true))
+                        {
+                            return false;
+                        }
+                    }
+                }
+
+                return FileSystemName.MatchesSimpleExpression(match, name, ignoreCase: true);
+            },
+            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                (entry.Attributes & FileAttributes.ReparsePoint) == 0 && !IsOwn(entry.ToFullPath()),
+        };
+    }
+
     internal static bool IsUnder(string path, string root)
     {
         var trimmedRoot = Trim(root);

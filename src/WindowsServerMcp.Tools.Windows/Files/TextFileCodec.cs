@@ -131,8 +131,52 @@ public static partial class TextFileCodec
 
     public static string NormalizeNewLines(string text, string newLine) => AnyNewLine().Replace(text, newLine);
 
+    /// <summary>
+    /// Refuses text the file's encoding cannot hold. Latin-1 (used for files that are not valid UTF-8) would
+    /// otherwise turn every character above U+00FF into '?', silently, after the change had been approved.
+    /// </summary>
+    public static void EnsureEncodable(string text, Encoding encoding)
+    {
+        var strict = (Encoding)encoding.Clone();
+        strict.EncoderFallback = EncoderFallback.ExceptionFallback;
+        try
+        {
+            strict.GetByteCount(text);
+        }
+        catch (EncoderFallbackException)
+        {
+            var index = FirstUnencodable(text, strict);
+            var line = 1 + text.AsSpan(0, index).Count('\n');
+            var character = char.IsSurrogate(text[index]) && index + 1 < text.Length ? text.Substring(index, 2) : text[index].ToString();
+            throw new McpException(
+                $"Line {line} contains '{character}' (U+{char.ConvertToUtf32(character, 0):X4}), which this file's encoding ({encoding.WebName}) cannot store; " +
+                "it would be written as '?'. Use characters the file can hold, or convert the file to UTF-8 deliberately first.");
+        }
+    }
+
+    private static int FirstUnencodable(string text, Encoding strict)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            var length = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
+            try
+            {
+                strict.GetByteCount(text.AsSpan(i, length));
+            }
+            catch (EncoderFallbackException)
+            {
+                return i;
+            }
+
+            i += length - 1;
+        }
+
+        return 0;
+    }
+
     public static byte[] Encode(string text, Encoding encoding, bool withBom)
     {
+        EnsureEncodable(text, encoding);
         var body = encoding.GetBytes(text);
         if (!withBom)
         {
@@ -153,12 +197,18 @@ public static partial class TextFileCodec
 
     /// <summary>
     /// Writes via a temp file in the same folder, then swaps it in with File.Replace (which keeps the
-    /// original's ACL and attributes), so readers never see a half-written file.
+    /// original's ACL and attributes), so readers never see a half-written file. File.Replace is given a
+    /// backup name: without one, a failed rename (error 1176) leaves no file at the path at all. Sharing
+    /// violations (IIS or an editor reading the file at that moment) are retried briefly.
     /// </summary>
-    public static void WriteAtomic(string path, byte[] bytes)
+    public static void WriteAtomic(string path, byte[] bytes) => WriteAtomic(path, bytes, static (temp, target, backup) => File.Replace(temp, target, backup, ignoreMetadataErrors: true));
+
+    internal static void WriteAtomic(string path, byte[] bytes, Action<string, string, string> replace)
     {
         var directory = Path.GetDirectoryName(path)!;
-        var temp = Path.Combine(directory, $".{Path.GetFileName(path)}.smcp-{Guid.NewGuid():N}.tmp");
+        var stamp = Guid.NewGuid().ToString("N");
+        var temp = Path.Combine(directory, $".{Path.GetFileName(path)}.smcp-{stamp}.tmp");
+        var backup = Path.Combine(directory, $".{Path.GetFileName(path)}.smcp-{stamp}.bak");
         try
         {
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
@@ -167,13 +217,31 @@ public static partial class TextFileCodec
                 stream.Flush(flushToDisk: true);
             }
 
-            if (File.Exists(path))
-            {
-                File.Replace(temp, path, destinationBackupFileName: null, ignoreMetadataErrors: true);
-            }
-            else
+            if (!File.Exists(path))
             {
                 File.Move(temp, path);
+                return;
+            }
+
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    replace(temp, path, backup);
+                    break;
+                }
+                catch (IOException ex) when (IsTransient(ex) && attempt < 5)
+                {
+                    RestoreOriginal(path, backup);
+                    Thread.Sleep(100 * attempt);
+                }
+                catch (IOException ex)
+                {
+                    RestoreOriginal(path, backup);
+                    throw new McpException(IsTransient(ex)
+                        ? $"'{path}' is held open by another process, so it was not changed. Try again in a moment."
+                        : $"Could not replace '{path}' ({ex.Message.Trim()}); the original was kept.");
+                }
             }
         }
         finally
@@ -182,6 +250,24 @@ public static partial class TextFileCodec
             {
                 File.Delete(temp);
             }
+
+            // Only drop the backup once the path holds a file again (new or original).
+            if (File.Exists(backup) && File.Exists(path))
+            {
+                File.Delete(backup);
+            }
+        }
+    }
+
+    // 32 sharing violation, 33 lock violation, 1175 replaced file could not be removed, 1176/1177 rename failed.
+    private static bool IsTransient(IOException ex) => (ex.HResult & 0xFFFF) is 32 or 33 or 1175 or 1176 or 1177;
+
+    /// <summary>After a failed File.Replace the original may be left under the backup name (error 1177); put it back.</summary>
+    private static void RestoreOriginal(string path, string backup)
+    {
+        if (!File.Exists(path) && File.Exists(backup))
+        {
+            File.Move(backup, path);
         }
     }
 

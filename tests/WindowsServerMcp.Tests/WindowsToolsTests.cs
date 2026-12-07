@@ -31,6 +31,27 @@ public sealed class EventLogXPathTests
         Assert.Equal("*[EventData[Data[@Name='param1']='World Wide Web Publishing Service']]", xpath);
     }
 
+    [Fact]
+    public void Scm_events_match_the_service_key_name_in_their_binary_data()
+    {
+        var predicate = EventLogXPath.ScmServicePredicate("smcp-test-svc", "SMCP test service (changed)");
+
+        Assert.StartsWith("(EventData[Data[@Name='param1']='SMCP test service (changed)'] or ", predicate, StringComparison.Ordinal);
+        // The binary data of a 7034 and a 7036 event for smcp-test-svc, as logged on Server 2016.
+        Assert.Contains("EventData[Binary='73006D00630070002D0074006500730074002D007300760063000000']", predicate, StringComparison.Ordinal);
+        Assert.Contains("EventData[Binary='73006D00630070002D0074006500730074002D007300760063002F0034000000']", predicate, StringComparison.Ordinal);
+        // No unterminated name: the event log matches binary data by prefix, so that would also find smcp-test-svc2.
+        Assert.DoesNotContain("EventData[Binary='73006D00630070002D0074006500730074002D007300760063']", predicate, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_predicate_is_added_alongside_the_system_filter()
+    {
+        var xpath = EventLogXPath.Build(null, TimeSpan.FromMinutes(1), "Service Control Manager", predicate: "(EventData[Binary='00'])");
+
+        Assert.Equal("*[System[Provider[@Name='Service Control Manager'] and TimeCreated[timediff(@SystemTime) <= 60000]] and (EventData[Binary='00'])]", xpath);
+    }
+
     [Theory]
     [InlineData("plain", "'plain'")]
     [InlineData("O'Brien's service", "\"O'Brien's service\"")]
@@ -56,30 +77,46 @@ public sealed class EventLogXPathTests
 public sealed class ServiceParsingTests
 {
     [Fact]
-    public void Recovery_actions_are_parsed_from_the_registry_blob()
+    public void Recovery_settings_are_reported_in_seconds_with_never_as_null()
     {
-        // reset 86400 s, two placeholder pointers, 3 actions, array pointer, then {type, delay ms} pairs.
-        var ints = new[] { 86400, 0, 0, 3, 1, 1, 60000, 1, 120000, 0, 0 };
-        var blob = ints.SelectMany(BitConverter.GetBytes).ToArray();
+        var config = new FailureActionsConfig(
+            TimeSpan.FromDays(1),
+            null,
+            @"C:\Tools\alert.cmd",
+            [new(RecoveryActionType.Restart, TimeSpan.FromMinutes(1)), new(RecoveryActionType.Restart, TimeSpan.FromMinutes(2)), new(RecoveryActionType.None, TimeSpan.Zero)],
+            OnNonCrashFailures: true);
 
-        var recovery = RecoveryParser.Parse(blob);
+        var recovery = RecoveryOptions.From(config);
 
         Assert.NotNull(recovery);
         Assert.Equal(86400, recovery.ResetFailCountAfterSeconds);
         Assert.Equal(["restart service", "restart service", "none"], recovery.Actions.Select(a => a.Action));
         Assert.Equal([60, 120, 0], recovery.Actions.Select(a => a.DelaySeconds));
+        Assert.True(recovery.OnNonCrashFailures);
+        Assert.Null(RecoveryOptions.From(config with { ResetPeriod = null })!.ResetFailCountAfterSeconds);
     }
 
-    [Theory]
-    [InlineData(null)]
-    [InlineData(new byte[] { 1, 2, 3 })]
-    public void Recovery_parser_tolerates_missing_or_short_values(byte[]? blob) => Assert.Null(RecoveryParser.Parse(blob));
-
     [Fact]
-    public void Recovery_parser_rejects_an_action_count_beyond_the_blob()
+    public void No_recovery_configured_is_null() =>
+        Assert.Null(RecoveryOptions.From(new FailureActionsConfig(null, null, null, [], false)));
+
+    [Theory]
+    [InlineData(0u, 0u, null)]
+    [InlineData(1066u, 42u, "own error code 42")]
+    [InlineData(0x80070005u, 0u, "0x80070005")] // above int.MaxValue: used to throw OverflowException
+    [InlineData(1067u, 0u, "0x0000042B")]
+    public void Exit_codes_are_read_as_dwords_and_explained(uint exitCode, uint specific, string? expected)
     {
-        var blob = new[] { 0, 0, 0, 50, 0 }.SelectMany(BitConverter.GetBytes).ToArray();
-        Assert.Null(RecoveryParser.Parse(blob));
+        var meaning = WindowsServiceManager.DescribeExitCode(exitCode, specific);
+
+        if (expected is null)
+        {
+            Assert.Null(meaning);
+        }
+        else
+        {
+            Assert.Contains(expected, meaning, StringComparison.Ordinal);
+        }
     }
 
     [Theory]
@@ -97,7 +134,52 @@ public sealed class ServiceParsingTests
     [InlineData("w3wp.exe -ap Plain -h x", "Plain")]
     [InlineData("w3wp.exe -h x", null)]
     public void App_pool_is_read_from_the_w3wp_command_line(string commandLine, string? expected) =>
-        Assert.Equal(expected, ProcessSampler.ParseAppPool(commandLine));
+        Assert.Equal(expected, IisWorkerProcess.AppPool(commandLine));
+
+    [Fact]
+    public void A_windows_service_is_never_taken_for_iis()
+    {
+        var (mode, pool) = IisWorkerProcess.Detect(true, "SomePool", @"C:\Windows\System32\inetsrv\w3wp.exe", () => """w3wp.exe -ap "SomePool" """);
+        Assert.Equal(HostingMode.WindowsService, mode);
+        Assert.Null(pool);
+    }
+
+    [Fact]
+    public void App_pool_variable_means_iis()
+    {
+        var (mode, pool) = IisWorkerProcess.Detect(false, "WindowsServerMcp", @"C:\Program Files\dotnet\dotnet.exe", () => throw new InvalidOperationException("not read"));
+        Assert.Equal(HostingMode.Iis, mode);
+        Assert.Equal("WindowsServerMcp", pool);
+    }
+
+    [Fact]
+    public void W3wp_without_the_variable_is_iis_with_the_pool_from_its_command_line()
+    {
+        // What Server 2016 gives an in-process app: no APP_POOL_ID, but the worker's own command line.
+        var (mode, pool) = IisWorkerProcess.Detect(
+            false,
+            null,
+            @"c:\windows\system32\inetsrv\w3wp.exe",
+            () => """c:\windows\system32\inetsrv\w3wp.exe -ap "WindowsServerMcp" -a \\.\pipe\iisipm1 -h "C:\inetpub\temp\apppools\WindowsServerMcp\WindowsServerMcp.config" -w "" -m 0""");
+        Assert.Equal(HostingMode.Iis, mode);
+        Assert.Equal("WindowsServerMcp", pool);
+    }
+
+    [Fact]
+    public void W3wp_with_no_pool_argument_is_still_iis()
+    {
+        var (mode, pool) = IisWorkerProcess.Detect(false, "", @"C:\Windows\SysWOW64\inetsrv\W3WP.EXE", () => null);
+        Assert.Equal(HostingMode.Iis, mode);
+        Assert.Null(pool);
+    }
+
+    [Fact]
+    public void Anything_else_is_a_console_run()
+    {
+        var (mode, pool) = IisWorkerProcess.Detect(false, null, @"C:\inetpub\WindowsServerMcp\WindowsServerMcp.Host.exe", () => throw new InvalidOperationException("not read"));
+        Assert.Equal(HostingMode.Console, mode);
+        Assert.Null(pool);
+    }
 
     [Theory]
     [InlineData("svc", "svc")]
@@ -133,6 +215,30 @@ public sealed class ServiceGuardTests
         Assert.Contains("hosts this MCP", ex.Message, StringComparison.Ordinal);
         Assert.Throws<McpException>(() => guard.EnsureMayStop("HTTP", ["WAS", "W3SVC"])); // via dependents
     }
+
+    [Theory]
+    [InlineData("manual", ServiceStartChoice.Manual)]
+    [InlineData(" Demand ", ServiceStartChoice.Manual)]
+    [InlineData("on-demand", ServiceStartChoice.Manual)]
+    [InlineData("DISABLED", ServiceStartChoice.Disabled)]
+    [InlineData("auto", ServiceStartChoice.Automatic)]
+    [InlineData("delayed-auto", ServiceStartChoice.AutomaticDelayed)]
+    [InlineData("automatic-delayed", ServiceStartChoice.AutomaticDelayed)]
+    public void Start_types_are_normalised_before_the_guard_sees_them(string input, ServiceStartChoice expected)
+    {
+        var choice = ServiceStartTypes.Parse(input);
+
+        Assert.Equal(expected, choice);
+        Assert.Equal(expected is ServiceStartChoice.Manual or ServiceStartChoice.Disabled, ServiceStartTypes.StopsAutoStart(choice));
+    }
+
+    [Theory]
+    [InlineData("boot")]
+    [InlineData("system")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void Driver_and_unknown_start_types_are_refused(string? input) =>
+        Assert.Throws<McpException>(() => ServiceStartTypes.Parse(input));
 
     [Fact]
     public void As_a_windows_service_its_own_service_is_protected() =>

@@ -47,6 +47,11 @@ public sealed class IisLogReader
 
     public const long DefaultLineLimit = 2_000_000;
 
+    /// <summary>
+    /// Entries logged at or after <paramref name="sinceUtc"/>. Each file is entered at the window rather than read
+    /// from the top, and when the window holds more than <paramref name="lineLimit"/> lines the oldest are dropped,
+    /// so the newest requests are always there (truncated is then reported through <paramref name="onFinished"/>).
+    /// </summary>
     public IEnumerable<W3cEntry> Read(string directory, DateTime sinceUtc, long lineLimit, Action<long, bool> onFinished)
     {
         if (!Directory.Exists(directory))
@@ -60,35 +65,65 @@ public sealed class IisLogReader
             .OrderBy(f => f.LastWriteTimeUtc)
             .ToList();
 
+        var (segments, truncated) = Plan(files, sinceUtc, lineLimit);
+
         long lines = 0;
-        var truncated = false;
-        foreach (var file in files)
+        foreach (var (file, start) in segments)
         {
+            using var stream = Open(file.FullName);
             var parser = new W3cLogParser();
-            using var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, FileOptions.SequentialScan);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
+            if (start > 0 && W3cLogSeek.FieldsDirectiveBefore(stream, start) is { } fields)
+            {
+                parser.Parse(fields);
+            }
+
+            stream.Position = start;
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: start == 0);
             while (reader.ReadLine() is { } line)
             {
-                if (++lines > lineLimit)
-                {
-                    truncated = true;
-                    break;
-                }
-
+                lines++;
                 if (parser.Parse(line) is { } entry && entry.TimeUtc >= sinceUtc)
                 {
                     yield return entry;
                 }
             }
+        }
 
-            if (truncated)
+        onFinished(lines, truncated);
+    }
+
+    /// <summary>Where to start in each file: at the window, and for the oldest kept file late enough to stay within the limit.</summary>
+    internal static (List<(FileInfo File, long Start)> Segments, bool Truncated) Plan(IReadOnlyList<FileInfo> files, DateTime sinceUtc, long lineLimit)
+    {
+        var ranges = new List<(FileInfo File, long Start, long End)>(files.Count);
+        foreach (var file in files)
+        {
+            using var stream = Open(file.FullName);
+            ranges.Add((file, W3cLogSeek.FindWindowStart(stream, sinceUtc), stream.Length));
+        }
+
+        var budget = lineLimit;
+        var truncated = false;
+        var first = 0;
+        for (var i = ranges.Count - 1; i >= 0; i--)
+        {
+            using var stream = Open(ranges[i].File.FullName);
+            var (offset, count, cut) = W3cLogSeek.KeepLast(stream, ranges[i].Start, ranges[i].End, budget);
+            budget -= count;
+            if (cut || (budget <= 0 && i > 0))
             {
+                ranges[i] = (ranges[i].File, offset, ranges[i].End);
+                truncated = true;
+                first = i;
                 break;
             }
         }
 
-        onFinished(Math.Min(lines, lineLimit), truncated);
+        return (ranges.Skip(first).Select(r => (r.File, r.Start)).ToList(), truncated);
     }
+
+    private static FileStream Open(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, FileOptions.None);
 
     public static IisLogSummary Summarize(string site, string directory, IEnumerable<W3cEntry> entries, DateTime sinceUtc, Func<(long Lines, bool Truncated)> scanState, int top = 10)
     {

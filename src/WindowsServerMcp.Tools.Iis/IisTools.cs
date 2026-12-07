@@ -23,7 +23,7 @@ public sealed class IisTools(IisManager iis, IisLogReader logs)
     public IisSiteDetail GetSite([Description("Site name (or numeric site ID).")] string site) => iis.GetSite(site);
 
     [McpServerTool(Name = "iis_app_pools_list", Title = "List IIS app pools", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Every IIS application pool: state, .NET runtime, pipeline, identity, start mode, idle timeout, periodic recycle, rapid-fail protection, running worker processes, and which sites/applications use it.")]
+    [Description("Every IIS application pool: state, .NET runtime, pipeline, identity, start mode, idle timeout and action, periodic and scheduled recycles, memory limit, queue length, environment variables (secrets masked), rapid-fail protection, running worker processes, and which sites/applications use it.")]
     [RiskTier(RiskTier.Read)]
     public IReadOnlyList<IisAppPoolInfo> ListAppPools() => iis.ListAppPools();
 
@@ -136,7 +136,8 @@ public sealed class IisTools(IisManager iis, IisLogReader logs)
             return new StdoutLogResult(site, app.Path, false, null, null, [], "This application is not an ASP.NET Core app (no aspNetCore element in web.config).");
         }
 
-        var configured = app.AspNetCore.StdoutLogFile ?? @".\logs\stdout";
+        // ANCM expands environment variables here (%HOME%\LogFiles\stdout is common), and so must we.
+        var configured = Environment.ExpandEnvironmentVariables(app.AspNetCore.StdoutLogFile ?? @".\logs\stdout");
         var fullPrefix = Path.GetFullPath(Path.Combine(app.PhysicalPath, configured));
         var directory = Path.GetDirectoryName(fullPrefix)!;
         var prefix = Path.GetFileName(fullPrefix);

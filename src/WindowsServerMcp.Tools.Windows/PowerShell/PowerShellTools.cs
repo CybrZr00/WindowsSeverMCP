@@ -70,7 +70,8 @@ public sealed class PowerShellTools(PowerShellRunner runner, ToolActionContext a
                 $"Run this script on {Environment.MachineName} as {Environment.UserName}, with full language and administrator rights. " +
                 $"Commands: {(commands.Count == 0 ? "none" : string.Join(", ", commands))}." +
                 (check.IsReadOnly ? " (It only uses read-only commands; powershell_run_readonly could run it without approval.)" : string.Empty),
-                script.Length > 20_000 ? script[..20_000] + "\n… (truncated)" : script)))
+                script,
+                Verbatim: true)))
         {
             return null!;
         }

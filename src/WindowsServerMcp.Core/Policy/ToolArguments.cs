@@ -56,10 +56,7 @@ public static class ToolArguments
             return string.Empty;
         }
 
-        var setsSecret = arguments.Any(a => (a.Key.Equals("key", StringComparison.OrdinalIgnoreCase) || a.Key.Equals("name", StringComparison.OrdinalIgnoreCase))
-                                            && a.Value.ValueKind == JsonValueKind.String
-                                            && SecretRedactor.IsSecretName(LastSegment(a.Value.GetString())));
-
+        var setsSecret = SetsSecret(arguments);
         var builder = new StringBuilder();
         foreach (var (name, value) in arguments.OrderBy(a => a.Key, StringComparer.Ordinal))
         {
@@ -68,10 +65,7 @@ public static class ToolArguments
                 builder.Append("; ");
             }
 
-            var text = value.ValueKind == JsonValueKind.String ? value.GetString() ?? string.Empty : value.GetRawText();
-            text = NamingArguments.Contains(name) ? text
-                : SecretRedactor.IsSecretName(name) || (setsSecret && ValueArguments.Contains(name)) ? SecretRedactor.Mask
-                : SecretRedactor.RedactText(text);
+            var text = Render(name, value, setsSecret);
             if (text.Length > MaxValueChars)
             {
                 text = string.Concat(text.AsSpan(0, MaxValueChars), "…");
@@ -87,6 +81,31 @@ public static class ToolArguments
         }
 
         return builder.ToString();
+    }
+
+    /// <summary>Every argument on its own line, untruncated, with the same masking as <see cref="Summarize"/>: what an approver sees for a tool without a dry run.</summary>
+    public static string Describe(IEnumerable<KeyValuePair<string, JsonElement>>? arguments)
+    {
+        if (arguments is null || !arguments.Any())
+        {
+            return string.Empty;
+        }
+
+        var setsSecret = SetsSecret(arguments);
+        return string.Join("\n", arguments.OrderBy(a => a.Key, StringComparer.Ordinal).Select(a => $"{a.Key} = {Render(a.Key, a.Value, setsSecret)}"));
+    }
+
+    private static bool SetsSecret(IEnumerable<KeyValuePair<string, JsonElement>> arguments) =>
+        arguments.Any(a => (a.Key.Equals("key", StringComparison.OrdinalIgnoreCase) || a.Key.Equals("name", StringComparison.OrdinalIgnoreCase))
+                           && a.Value.ValueKind == JsonValueKind.String
+                           && SecretRedactor.IsSecretName(LastSegment(a.Value.GetString())));
+
+    private static string Render(string name, JsonElement value, bool setsSecret)
+    {
+        var text = value.ValueKind == JsonValueKind.String ? value.GetString() ?? string.Empty : value.GetRawText();
+        return NamingArguments.Contains(name) ? text
+            : SecretRedactor.IsSecretName(name) || (setsSecret && ValueArguments.Contains(name)) ? SecretRedactor.Mask
+            : SecretRedactor.RedactText(text);
     }
 
     private static string? LastSegment(string? key) => key?.Split(':', '/').LastOrDefault(s => s.Length > 0);

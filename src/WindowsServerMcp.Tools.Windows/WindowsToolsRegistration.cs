@@ -16,10 +16,13 @@ public static class WindowsToolsRegistration
         services.AddSingleton<EventLogService>();
         services.AddSingleton<WindowsServiceManager>();
         services.AddSingleton<ServiceGuard>();
+        services.AddSingleton<ServiceConfigTierResolver>();
+        services.AddSingleton<ServiceRecoveryTierResolver>();
         services.AddSingleton<Certificates.CertificateStoreReader>();
         services.AddSingleton<Files.FileAccessPolicy>();
         services.AddSingleton<Files.BackupStore>();
         services.AddScoped<Files.FileTools>(); // also used by ConfigTools for the shared write path
+        services.AddScoped<Files.JsonConfigEditor>(); // multi-key JSON edits: config_edit_json and appsettings_set
         services.AddSingleton<PowerShell.PowerShellRunner>();
         services.AddSingleton<ScheduledTasks.ScheduledTaskService>();
         services.AddSingleton<Firewall.FirewallService>();

@@ -64,6 +64,48 @@ public sealed class ToolCatalogTests
             $"{toolName} is marked [ApprovalPreview] but can never require approval.");
     }
 
+    [Theory]
+    [MemberData(nameof(AllTools))]
+    public void Tier_modifiers_point_at_real_arguments_and_resolvers(string toolName)
+    {
+        var (method, _) = Find(toolName);
+
+        // A misspelt argument would silently drop the approval the escalation exists for.
+        foreach (var escalation in method.GetCustomAttributes<EscalateTierAttribute>())
+        {
+            var parameter = method.GetParameters().SingleOrDefault(p => p.Name == escalation.Argument);
+            Assert.True(parameter is not null, $"{toolName}: [EscalateTier(\"{escalation.Argument}\")] names no parameter.");
+            Assert.True(parameter!.ParameterType == typeof(bool), $"{toolName}: [EscalateTier(\"{escalation.Argument}\")] must name a bool parameter.");
+        }
+
+        if (method.GetCustomAttribute<DynamicTierAttribute>() is { } dynamic)
+        {
+            Assert.True(typeof(IToolTierResolver).IsAssignableFrom(dynamic.ResolverType), $"{toolName}: {dynamic.ResolverType.Name} must implement IToolTierResolver.");
+        }
+    }
+
+    [Theory]
+    [InlineData("config_edit_json", RiskTier.Write, true)]
+    [InlineData("appsettings_set", RiskTier.Write, true)]
+    [InlineData("iis_app_pool_set", RiskTier.Write, true)]
+    [InlineData("iis_site_binding_add", RiskTier.Write, true)]
+    [InlineData("iis_site_binding_remove", RiskTier.Destructive, true)]
+    [InlineData("iis_site_binding_set_certificate", RiskTier.Write, true)]
+    [InlineData("iis_aspnetcore_set", RiskTier.Write, true)]
+    [InlineData("iis_app_offline", RiskTier.Operate, false)]
+    [InlineData("iis_httperr_log", RiskTier.Read, false)]
+    [InlineData("service_set_config", RiskTier.Write, true)]
+    [InlineData("service_set_recovery", RiskTier.Write, true)]
+    [InlineData("service_kill", RiskTier.Write, true)]
+    [InlineData("service_create", RiskTier.Destructive, true)]
+    [InlineData("service_delete", RiskTier.Destructive, true)]
+    public void Configuration_tools_have_their_planned_tier(string toolName, RiskTier tier, bool previews)
+    {
+        var (method, _) = Find(toolName);
+        Assert.Equal(tier, method.GetCustomAttribute<RiskTierAttribute>()!.Tier);
+        Assert.Equal(previews, method.GetCustomAttribute<WindowsServerMcp.Core.Approvals.ApprovalPreviewAttribute>() is not null);
+    }
+
     [Fact]
     public void Tool_names_are_unique() =>
         Assert.Equal(Tools().Count(), Tools().Select(t => t.Attribute.Name ?? t.Method.Name).Distinct().Count());

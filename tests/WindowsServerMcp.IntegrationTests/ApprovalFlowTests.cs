@@ -105,6 +105,45 @@ public sealed partial class ApprovalFlowTests : IClassFixture<FileToolsFactory>
     }
 
     [Fact]
+    public async Task Several_json_settings_change_under_one_approval_with_secrets_masked()
+    {
+        var path = NewFile("service.json", "{\n  // comment\n  \"Smtp\": { \"Host\": \"mail\", \"Password\": \"hunter2\" },\n  \"Beta\": true\n}\n");
+        await using var client = await _factory.CreateMcpClientAsync();
+        var args = new Dictionary<string, object?>
+        {
+            ["path"] = path,
+            ["set"] = JsonDocument.Parse("{\"Smtp:Host\": \"relay\", \"Smtp:Port\": 25, \"Smtp:Password\": \"s3cret\"}").RootElement,
+            ["remove"] = JsonDocument.Parse("[\"Beta\"]").RootElement,
+        };
+
+        var held = await client.CallToolAsync("config_edit_json", args, cancellationToken: Ct);
+        Assert.StartsWith("NOT RUN YET", Text(held), StringComparison.Ordinal);
+        var record = Store.Get(ApprovalIdFrom(held))!;
+        Assert.Contains("Smtp:Host: \"mail\" -> \"relay\"", record.Summary, StringComparison.Ordinal);
+        Assert.Contains("Smtp:Port: (new) 25", record.Summary, StringComparison.Ordinal);
+        Assert.Contains("Beta: removed (was true)", record.Summary, StringComparison.Ordinal);
+        foreach (var secret in new[] { "hunter2", "s3cret" })
+        {
+            Assert.DoesNotContain(secret, record.Summary, StringComparison.Ordinal);
+            Assert.DoesNotContain(secret, record.Details, StringComparison.Ordinal);
+        }
+
+        Decide(record.Id, ApprovalStatus.Approved);
+        var ran = await client.CallToolAsync("config_edit_json", args, cancellationToken: Ct);
+        Assert.NotEqual(true, ran.IsError);
+        Assert.Equal("written", JsonDocument.Parse(Text(ran)).RootElement.GetProperty("action").GetString());
+
+        var written = File.ReadAllText(path);
+        Assert.Contains("// comment", written, StringComparison.Ordinal);
+        using var document = JsonDocument.Parse(written, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
+        var smtp = document.RootElement.GetProperty("Smtp");
+        Assert.Equal("relay", smtp.GetProperty("Host").GetString());
+        Assert.Equal(25, smtp.GetProperty("Port").GetInt32());
+        Assert.Equal("s3cret", smtp.GetProperty("Password").GetString());
+        Assert.False(document.RootElement.TryGetProperty("Beta", out _));
+    }
+
+    [Fact]
     public async Task A_tool_without_dry_run_support_never_runs_before_approval()
     {
         await using var client = await _factory.CreateMcpClientAsync();
@@ -113,7 +152,8 @@ public sealed partial class ApprovalFlowTests : IClassFixture<FileToolsFactory>
 
         var held = await client.CallToolAsync("test_write_counting", args, cancellationToken: Ct);
         Assert.Equal(before, TestTools.CountingRuns);
-        Assert.Contains("label=a", Store.Get(ApprovalIdFrom(held))!.Summary, StringComparison.Ordinal);
+        // Without a dry run the approver sees every argument, in full.
+        Assert.Contains("label = a", Store.Get(ApprovalIdFrom(held))!.Details, StringComparison.Ordinal);
 
         // Different arguments do not ride on someone else's approval.
         Decide(ApprovalIdFrom(held), ApprovalStatus.Approved);
@@ -191,6 +231,29 @@ public sealed partial class ApprovalFlowTests : IClassFixture<FileToolsFactory>
         var reveal = await client.CallToolAsync("fs_read", new Dictionary<string, object?> { ["path"] = path, ["revealSecrets"] = true }, cancellationToken: Ct);
         Assert.StartsWith("NOT RUN YET: this is a Write action", Text(reveal), StringComparison.Ordinal);
         Assert.DoesNotContain("hunter2", Text(reveal), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Searching_cannot_be_used_to_guess_a_masked_secret()
+    {
+        var folder = Path.Combine(_factory.Root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "appsettings.json"), "{ \"Smtp\": { \"Password\": \"hunter2\" } }");
+        await using var client = await _factory.CreateMcpClientAsync();
+
+        async Task<string> SearchAsync(string query) => Text(await client.CallToolAsync("fs_search",
+            new Dictionary<string, object?> { ["path"] = folder, ["query"] = query, ["isRegex"] = true }, cancellationToken: Ct));
+
+        // A wrong guess and a right guess must look the same, or the secret leaks a character at a time.
+        var right = JsonDocument.Parse(await SearchAsync("\"Password\":\\s*\"h")).RootElement;
+        var wrong = JsonDocument.Parse(await SearchAsync("\"Password\":\\s*\"x")).RootElement;
+        Assert.Equal(0, right.GetProperty("matches").GetInt32());
+        Assert.Equal(0, wrong.GetProperty("matches").GetInt32());
+
+        // Searching for the key itself still finds the line, masked.
+        var key = await SearchAsync("\"Password\"");
+        Assert.Contains("appsettings.json", key, StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", key, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Security.Principal;
 using WindowsServerMcp.Core.Configuration;
 using WindowsServerMcp.Core.Hosting;
+using WindowsServerMcp.Tools.Windows.SystemInfo;
 
 namespace WindowsServerMcp.Host;
 
@@ -11,11 +12,8 @@ internal static class HostInfoFactory
 
     public static ServerMcpHostInfo Create(IWebHostEnvironment environment, IConfiguration configuration, bool isWindowsService)
     {
-        // IIS sets APP_POOL_ID in every worker process.
-        var appPool = Environment.GetEnvironmentVariable("APP_POOL_ID");
-        var mode = isWindowsService ? HostingMode.WindowsService
-            : !string.IsNullOrEmpty(appPool) ? HostingMode.Iis
-            : HostingMode.Console;
+        // APP_POOL_ID is not always visible in-process, so a w3wp.exe process counts as IIS too.
+        var (mode, appPool) = IisWorkerProcess.DetectCurrent(isWindowsService);
 
         using var identity = WindowsIdentity.GetCurrent();
         var elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
@@ -40,7 +38,7 @@ internal static class HostInfoFactory
 
         return new ServerMcpHostInfo(
             Mode: mode,
-            AppPoolName: string.IsNullOrEmpty(appPool) ? null : appPool,
+            AppPoolName: appPool,
             ServiceName: isWindowsService ? ServiceName : null,
             ProcessId: Environment.ProcessId,
             ProcessIdentity: identity.Name,

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
 using WindowsServerMcp.Core.Approvals;
@@ -83,6 +84,14 @@ public sealed class JsonTextEditorTests
     }
 
     [Fact]
+    public void An_object_holding_only_comments_keeps_them()
+    {
+        var result = JsonTextEditor.SetValue("{\n  \"A\": {\n    // set B here\n  }\n}", "A:B", "true", createMissing: true);
+
+        Assert.Equal("{\n  \"A\": {\n    // set B here\n    \"B\": true\n  }\n}", result.Text);
+    }
+
+    [Fact]
     public void Edits_array_elements_and_whole_objects()
     {
         Assert.Equal("{\"Urls\":[\"a\",\"c\"]}", JsonTextEditor.SetValue("{\"Urls\":[\"a\",\"b\"]}", "/Urls/1", "\"c\"", false).Text);
@@ -115,6 +124,91 @@ public sealed class JsonTextEditorTests
     [Fact]
     public void Pointer_escapes_are_honoured() =>
         Assert.Equal(["a/b", "c~d"], JsonTextEditor.ParsePointer("/a~1b/c~0d"));
+
+    [Fact]
+    public void Removes_a_member_with_its_comma()
+    {
+        var middle = JsonTextEditor.Remove("{\n  \"A\": 1,\n  \"B\": 2,\n  \"C\": 3\n}", "B");
+        Assert.Equal("{\n  \"A\": 1,\n  \"C\": 3\n}", middle.Text);
+        Assert.Equal("2", middle.OldValue);
+
+        // The last member takes the comma before it, and the comment after that comma stays.
+        Assert.Equal("{\n  \"A\": 1 // keep\n}", JsonTextEditor.Remove("{\n  \"A\": 1, // keep\n  \"B\": 2\n}", "b").Text);
+        Assert.Equal("{\n}", JsonTextEditor.Remove("{\n  \"A\": 1\n}", "A").Text);
+        Assert.Equal("{\r\n  \"B\": 2\r\n}", JsonTextEditor.Remove("{\r\n  \"A\": 1,\r\n  \"B\": 2\r\n}", "A").Text);
+        Assert.Equal("{\"Urls\":[\"a\",\"c\"]}", JsonTextEditor.Remove("{\"Urls\":[\"a\",\"b\",\"c\"]}", "Urls:1").Text);
+
+        var nested = JsonTextEditor.Remove(Settings, "Logging:LogLevel:Microsoft.AspNetCore");
+        Assert.Contains("\"Default\": \"Information\" /* keep this comment */\n    }", nested.Text, StringComparison.Ordinal);
+        Assert.Contains("// logging settings", nested.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Refuses_to_remove_what_is_not_there()
+    {
+        Assert.Throws<McpException>(() => JsonTextEditor.Remove(Settings, "Logging:Nope"));
+        Assert.Throws<McpException>(() => JsonTextEditor.Remove("{\"Urls\":[\"a\"]}", "Urls:-"));
+    }
+
+    [Theory]
+    [InlineData("Urls:-")]
+    [InlineData("/Urls/1")]
+    public void Appends_to_an_array(string key)
+    {
+        Assert.Equal("{\"Urls\":[\"a\", \"b\"]}", JsonTextEditor.SetValue("{\"Urls\":[\"a\"]}", key, "\"b\"", createMissing: true).Text);
+        Assert.Equal(
+            "{\n  \"Urls\": [\n    \"a\",\n    \"b\"\n  ]\n}",
+            JsonTextEditor.SetValue("{\n  \"Urls\": [\n    \"a\"\n  ]\n}", key, "\"b\"", createMissing: true).Text);
+    }
+
+    [Fact]
+    public void Appends_into_an_empty_array() =>
+        Assert.Equal("{\n  \"Urls\": [\n    \"b\"\n  ]\n}", JsonTextEditor.SetValue("{\n  \"Urls\": []\n}", "Urls:-", "\"b\"", createMissing: true).Text);
+
+    [Fact]
+    public void Refuses_a_key_that_appears_twice()
+    {
+        var error = Assert.Throws<McpException>(() => JsonTextEditor.SetValue("{\"Mode\": 1, \"mode\": 2}", "Mode", "3", false));
+        Assert.Contains("2 times", error.Message, StringComparison.Ordinal);
+        Assert.False(JsonTextEditor.Contains("{\"Mode\": 1, \"mode\": 2}", "Mode"));
+    }
+
+    [Fact]
+    public void Applies_a_batch_of_sets_and_removes()
+    {
+        var (text, changes) = JsonTextEditor.Edit(
+            Settings,
+            [("Logging:LogLevel:Default", JsonValue.Create("Debug")), ("Smtp:Port", JsonValue.Create(25))],
+            ["AllowedHosts"],
+            createMissing: true);
+
+        using var document = JsonDocument.Parse(text, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
+        Assert.Equal("Debug", document.RootElement.GetProperty("Logging").GetProperty("LogLevel").GetProperty("Default").GetString());
+        Assert.Equal(25, document.RootElement.GetProperty("Smtp").GetProperty("Port").GetInt32());
+        Assert.False(document.RootElement.TryGetProperty("AllowedHosts", out _));
+        Assert.Contains("/* keep this comment */", text, StringComparison.Ordinal);
+
+        Assert.Equal(3, changes.Count);
+        Assert.Equal(("\"Information\"", "\"Debug\"", false), (changes[0].OldValue, changes[0].NewValue, changes[0].Created));
+        Assert.True(changes[1].Created);
+        Assert.True(changes[2].Removed);
+    }
+
+    [Fact]
+    public void A_batch_refuses_overlapping_keys()
+    {
+        Assert.Throws<McpException>(() => JsonTextEditor.Edit(Settings, [("Logging", null), ("Logging:LogLevel:Default", JsonValue.Create("Debug"))], [], true));
+        Assert.Throws<McpException>(() => JsonTextEditor.Edit(Settings, [("AllowedHosts", JsonValue.Create("x"))], ["allowedhosts"], true));
+        Assert.Throws<McpException>(() => JsonTextEditor.Edit(Settings, [], [], true));
+    }
+
+    [Fact]
+    public void Describes_changes_with_secrets_masked()
+    {
+        Assert.Equal("Smtp:Port: 25 -> 26", JsonConfigEditor.Describe(new JsonKeyChange("Smtp:Port", "25", "26", false, false)));
+        Assert.Equal("Smtp:Password: (new) " + SecretRedactor.Mask, JsonConfigEditor.Describe(new JsonKeyChange("Smtp:Password", null, "\"hunter2\"", true, false)));
+        Assert.DoesNotContain("hunter2", JsonConfigEditor.Describe(new JsonKeyChange("ConnectionStrings:Main", "\"Server=x;Password=hunter2\"", null, false, false)), StringComparison.Ordinal);
+    }
 }
 
 public sealed class LineDiffTests
@@ -197,6 +291,55 @@ public sealed class TextFileCodecTests : IDisposable
 
         Assert.Equal("{\"a\":1}", File.ReadAllText(path));
         Assert.Single(Directory.GetFiles(_directory));
+    }
+
+    [Fact]
+    public void A_failed_replace_puts_the_original_back()
+    {
+        var path = Write("r.json", "{\"keep\":true}"u8.ToArray());
+
+        // Error 1177: Windows moved the original to the backup name, then could not move the new file in.
+        var ex = Assert.Throws<McpException>(() => TextFileCodec.WriteAtomic(path, "{}"u8.ToArray(), (temp, target, backup) =>
+        {
+            File.Move(target, backup);
+            throw new IOException("Unable to move the replacement file", unchecked((int)0x80070499));
+        }));
+
+        Assert.Contains("held open", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("{\"keep\":true}", File.ReadAllText(path));
+        Assert.Single(Directory.GetFiles(_directory));
+    }
+
+    [Fact]
+    public void A_sharing_violation_is_retried()
+    {
+        var path = Write("s.json", "{}"u8.ToArray());
+        var attempts = 0;
+
+        TextFileCodec.WriteAtomic(path, "{\"a\":2}"u8.ToArray(), (temp, target, backup) =>
+        {
+            if (++attempts < 3)
+            {
+                throw new IOException("The process cannot access the file", unchecked((int)0x80070020));
+            }
+
+            File.Replace(temp, target, backup, ignoreMetadataErrors: true);
+        });
+
+        Assert.Equal(3, attempts);
+        Assert.Equal("{\"a\":2}", File.ReadAllText(path));
+        Assert.Single(Directory.GetFiles(_directory));
+    }
+
+    [Fact]
+    public void Latin1_files_refuse_characters_they_would_turn_into_question_marks()
+    {
+        var ex = Assert.Throws<McpException>(() => TextFileCodec.Encode("caf\u00e9\nprice: 5 \u20ac", Encoding.Latin1, withBom: false));
+
+        Assert.Contains("Line 2", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("U+20AC", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(4, TextFileCodec.Encode("caf\u00e9", Encoding.Latin1, withBom: false).Length); // the accented e is one byte in Latin-1
+        TextFileCodec.EnsureEncodable("anything \u20ac \U0001F600", new UTF8Encoding(false));
     }
 }
 

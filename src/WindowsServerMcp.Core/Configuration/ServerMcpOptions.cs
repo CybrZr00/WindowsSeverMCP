@@ -154,6 +154,12 @@ public sealed class ApprovalOptions
 
     /// <summary>The approver must have logged in to the STS within this many minutes.</summary>
     public int FreshSignInMinutes { get; set; } = 5;
+
+    /// <summary>
+    /// The address people open approval links on, e.g. https://web01.example.local:8443. When empty, links
+    /// use the address the agent connected to, which is wrong when the agent connects as localhost.
+    /// </summary>
+    public string? PublicBaseUrl { get; set; }
 }
 
 public sealed class FilesOptions

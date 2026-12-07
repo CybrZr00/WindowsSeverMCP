@@ -6,7 +6,12 @@ namespace WindowsServerMcp.Tools.Sql;
 
 /// <summary>One statement as the classifier saw it.</summary>
 /// <param name="Transactional">False for statements SQL Server refuses inside a user transaction (BACKUP, ALTER DATABASE, …).</param>
-public sealed record SqlStatementInfo(string Kind, RiskTier Tier, string Text, int Line, bool Transactional, string? Warning);
+/// <param name="DryRunSafe">
+/// False when running the statement and rolling back would not undo everything it did: stored procedures
+/// (which may call xp_cmdshell, send mail, start jobs), dynamic SQL, other servers, unknown statements.
+/// Those are never run before approval.
+/// </param>
+public sealed record SqlStatementInfo(string Kind, RiskTier Tier, string Text, int Line, bool Transactional, string? Warning, bool DryRunSafe = true);
 
 public sealed record SqlBatch(string Text, int StartLine);
 
@@ -25,6 +30,9 @@ public sealed record SqlClassification(
     public bool HasTransactionControl => Statements.Any(s => s.Kind == "TRANSACTION CONTROL");
 
     public bool HasNonTransactional => Statements.Any(s => !s.Transactional);
+
+    /// <summary>Every statement can be run and rolled back with nothing left behind, so a dry run is safe.</summary>
+    public bool IsDryRunSafe => Statements.All(s => s.DryRunSafe);
 }
 
 /// <summary>
@@ -58,6 +66,16 @@ public static class SqlClassifier
 
         var visitor = new StatementVisitor(sql);
         script.Accept(visitor);
+
+        // Remote access inside an IF/WHILE condition belongs to no visited statement; still count it.
+        var remote = new RemoteAccessFinder();
+        script.Accept(remote);
+        if (remote.Found is { } how && !visitor.Statements.Any(s => s.Warning?.StartsWith("Uses OPEN", StringComparison.Ordinal) == true))
+        {
+            visitor.Statements.Add(new SqlStatementInfo($"REMOTE ACCESS ({how})", RiskTier.Destructive, how, 1, true,
+                $"Uses {how}, which runs on another server and cannot be checked or rolled back.", DryRunSafe: false));
+        }
+
         return new SqlClassification(batches, visitor.Statements, []);
     }
 
@@ -88,9 +106,27 @@ public static class SqlClassifier
             }
 
             var (kind, tier, transactional, warning) = Describe(node);
+            var dryRunSafe = !NotDryRunSafe(node, kind, warning);
+            var remote = new RemoteAccessFinder();
+            node.Accept(remote);
+            if (remote.Found is { } how)
+            {
+                // OPENQUERY / OPENROWSET / OPENDATASOURCE run SQL on another server: no rollback reaches it.
+                tier = RiskTier.Destructive;
+                dryRunSafe = false;
+                warning = $"Uses {how}, which runs on another server and cannot be checked or rolled back.";
+            }
+
             var text = sql.Substring(node.StartOffset, node.FragmentLength).Trim();
-            Statements.Add(new SqlStatementInfo(kind, tier, text.Length > 300 ? text[..300] + "…" : text, node.StartLine, transactional, warning));
+            Statements.Add(new SqlStatementInfo(kind, tier, text.Length > 300 ? text[..300] + "..." : text, node.StartLine, transactional, warning, dryRunSafe));
         }
+
+        /// <summary>Procedures, dynamic SQL, INSERT ... EXEC and statements this classifier does not know.</summary>
+        private static bool NotDryRunSafe(TSqlStatement node, string kind, string? warning) =>
+            node is ExecuteStatement
+            || (node is InsertStatement { InsertSpecification.InsertSource: ExecuteInsertSource })
+            || (warning?.StartsWith("Statement type not recognised", StringComparison.Ordinal) ?? false)
+            || kind.StartsWith("EXEC", StringComparison.Ordinal);
 
         private static (string Kind, RiskTier Tier, bool Transactional, string? Warning) Describe(TSqlStatement node)
         {
@@ -107,6 +143,10 @@ public static class SqlClassifier
                     or ContinueStatement or WaitForStatement or ThrowStatement or RaiseErrorStatement or GoToStatement or LabelStatement
                     or DeclareCursorStatement or OpenCursorStatement or FetchCursorStatement or CloseCursorStatement or DeallocateCursorStatement:
                     return (Label(node), RiskTier.Read, true, null);
+
+                case InsertStatement { InsertSpecification.InsertSource: ExecuteInsertSource source } insert:
+                    var (_, procedureTier, _, procedureWarning) = DescribeExecute(source.Execute);
+                    return ($"INSERT {Target(insert.InsertSpecification.Target)} EXEC", procedureTier > RiskTier.Write ? procedureTier : RiskTier.Write, true, procedureWarning);
 
                 case InsertStatement insert:
                     return ($"INSERT {Target(insert.InsertSpecification.Target)}", RiskTier.Write, true, null);
@@ -130,7 +170,7 @@ public static class SqlClassifier
                     return ($"TRUNCATE {Name(truncate.TableName)}", RiskTier.Destructive, true, "TRUNCATE removes every row.");
 
                 case ExecuteStatement execute:
-                    return DescribeExecute(execute);
+                    return DescribeExecute(execute.ExecuteSpecification);
 
                 case BeginTransactionStatement or CommitTransactionStatement or RollbackTransactionStatement or SaveTransactionStatement:
                     return ("TRANSACTION CONTROL", RiskTier.Write, true, null);
@@ -181,9 +221,8 @@ public static class SqlClassifier
             return (Label(node), RiskTier.Destructive, true, "Statement type not recognised; treated as destructive.");
         }
 
-        private static (string, RiskTier, bool, string?) DescribeExecute(ExecuteStatement execute)
+        private static (string, RiskTier, bool, string?) DescribeExecute(ExecuteSpecification spec)
         {
-            var spec = execute.ExecuteSpecification;
             if (spec.LinkedServer is not null)
             {
                 return ("EXEC AT linked server", RiskTier.Destructive, true, "Runs SQL on another server; it cannot be checked.");
@@ -237,5 +276,17 @@ public static class SqlClassifier
             var words = System.Text.RegularExpressions.Regex.Replace(typeName, "(?<=[a-z0-9])(?=[A-Z])", " ");
             return words.ToUpperInvariant();
         }
+    }
+
+    /// <summary>Finds OPENQUERY, OPENROWSET (to another server) and OPENDATASOURCE anywhere inside a statement.</summary>
+    private sealed class RemoteAccessFinder : TSqlFragmentVisitor
+    {
+        public string? Found { get; private set; }
+
+        public override void Visit(OpenQueryTableReference node) => Found ??= "OPENQUERY";
+
+        public override void Visit(OpenRowsetTableReference node) => Found ??= "OPENROWSET";
+
+        public override void Visit(AdHocTableReference node) => Found ??= "OPENDATASOURCE";
     }
 }

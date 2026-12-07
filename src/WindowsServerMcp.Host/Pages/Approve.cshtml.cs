@@ -131,7 +131,8 @@ public sealed class ApproveModel(
         {
             // Shown whatever the status, so the next attempt does not fail the same way.
             notices.Add($"Your STS sign-in did not use two-factor authentication (it reported: {(SignInMethods.Count == 0 ? "nothing" : string.Join(", ", SignInMethods))}). " +
-                        "Approving needs a 2FA sign-in: if your STS remembers this browser for 2FA, make it forget it, then sign out here and back in." +
+                        "Approving needs a 2FA sign-in. If the STS did not ask for a code, it remembers this browser for 2FA: open the link in a private " +
+                        "window, or make the STS forget this browser. If it did ask and still reports no mfa, the STS is not putting mfa in its amr claim." +
                         (Status == ApprovalStatus.Pending ? " You can still deny." : string.Empty));
         }
 
