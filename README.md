@@ -54,10 +54,12 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   |---|---|---|
   | Read | `server_health`, `services_list`, `iis_logs_summary` | runs |
   | Operate | `service_restart`, `iis_app_pool_recycle`, `scheduled_task_run`, `browser_click` (within an approved browser session) | runs, audited |
-  | Write | `config_set_json_value`, `fs_write`, `service_set_start_type`, `sql_execute` with INSERT/UPDATE…WHERE, `fs_read` with `revealSecrets`, `scheduled_task_set_enabled`, `firewall_rule_add`, `browser_session_start` | needs approval |
-  | Destructive | `fs_delete`, `sql_execute` with DELETE/DROP/TRUNCATE/ALTER/dynamic SQL, `powershell_run`, `firewall_rule_remove` | needs approval |
+  | Write | `appsettings_set`, `iis_app_pool_set`, `service_set_config`, `config_set_json_value`, `fs_write`, `service_set_start_type`, `sql_execute` with INSERT/UPDATE…WHERE, `fs_read` with `revealSecrets`, `scheduled_task_set_enabled`, `firewall_rule_add`, `browser_session_start` | needs approval |
+  | Destructive | `fs_delete`, `sql_execute` with DELETE/DROP/TRUNCATE/ALTER/dynamic SQL, `powershell_run`, `firewall_rule_remove`, `service_create`, `service_delete`, `iis_site_binding_remove` | needs approval |
 
-  A tool without a tier is treated as Destructive. `ServerMcp:Policy` adds a read-only kill switch,
+  A tool without a tier is treated as Destructive. Some Write tools need the Destructive approval for
+  particular arguments: an app pool or service set to run as LocalSystem, a new service program, or a
+  service recovery action that runs a command. `ServerMcp:Policy` adds a read-only kill switch,
   per-tool overrides and a disabled-tools list.
 - **Approvals.** The first call to a Write or Destructive tool changes nothing:
   1. The server dry-runs the tool (only tools built to dry-run; any other tool is never run early)
@@ -133,13 +135,16 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
     secrets listed in `Browser:FillableSecrets`, on the hosts listed for each. The value is masked in
     everything returned, and blacked out in screenshots.
 - **Self-protection.** The server will not stop W3SVC or WAS while hosted in IIS, or its own service
-  when running as a Windows service. It will not stop or recycle its own app pool or site, or touch
-  services in `ProtectedServices`.
+  when running as a Windows service. It will not stop, recycle or reconfigure its own app pool or site.
+  Services in `ProtectedServices` can't be stopped, disabled, reconfigured, killed or deleted.
+- **Accounts.** App pools and services that run as a user account get the password from a stored
+  secret, named in the call (`passwordSecret`). No tool takes a password, and the MCP's own STS secret
+  is refused.
 - **Audit.** Every call is written to `App_Data/logs/audit-*.log`, blocked calls included. Each entry
   records the device, the user, the client IP, the tier, the outcome, the duration and a hash of the
   arguments. Secret-looking argument values are masked.
 
-## Tools (99)
+## Tools (113)
 
 - **Desktop (agent in an administrator's session):**
   - `desktop_sessions` (no approval)
@@ -166,14 +171,21 @@ IP allow list → device key (Bearer smcp_…) → MCP (stateless) → tool gate
   - Read: `fs_list`, `fs_read`, `fs_tail`, `fs_search`
   - Change: `fs_write`, `fs_replace_text`, `fs_delete`
   - Backups: `backups_list`, `backup_restore`
-- **Config:** `config_read`, `config_set_json_value`, `appsettings_effective`
+- **Config:**
+  - Read: `config_read`, `appsettings_effective`
+  - Change: `appsettings_set` (by site and key, in the file that wins), `config_edit_json` (several keys in any allowed JSON file), `config_set_json_value`
 - **System:** `server_info`, `system_resources`, `processes_top`, `certificates_list`
-- **Services:** `services_list`, `service_get`, `service_start`, `service_stop`, `service_restart`, `service_set_start_type`
+- **Services:**
+  - Read and control: `services_list`, `service_get`, `service_start`, `service_stop`, `service_restart`
+  - Configure: `service_set_start_type`, `service_set_config`, `service_set_recovery`
+  - Create and remove: `service_create`, `service_delete`, and `service_kill` for one that hangs
 - **Event logs:** `eventlog_summary`, `eventlog_query`, `eventlog_list_logs`
 - **IIS:**
   - Inventory: `iis_sites_list`, `iis_site_get`, `iis_app_pools_list`, `iis_worker_processes`
   - Control: `iis_site_start`/`stop`, `iis_app_pool_start`/`stop`/`recycle`
-  - Logs and config: `iis_logs_summary`, `iis_logs_query`, `iis_aspnetcore_stdout_log`, `iis_config_get`
+  - Logs and config: `iis_logs_summary`, `iis_logs_query`, `iis_httperr_log`, `iis_aspnetcore_stdout_log`, `iis_config_get`
+  - Configure: `iis_app_pool_set`, `iis_aspnetcore_set`, `iis_app_offline`
+  - Bindings: `iis_site_binding_add`, `iis_site_binding_set_certificate`, `iis_site_binding_remove`
 
 ## Develop
 

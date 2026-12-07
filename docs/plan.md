@@ -191,6 +191,23 @@ deploy/Install-WindowsServerMcp.ps1, Update-WindowsServerMcp.ps1, appsettings.Pr
   - **The person at the desktop** sees a notice and can pause control from the tray.
   - **Known limits:** the agent needs the .NET 10 Desktop Runtime. Locked or disconnected sessions, UAC prompts and the lock screen are out of reach. There is no desktop counterpart to `browser_fill_secret` yet.
 
+**Phase 8 — Day-to-day configuration** (done)
+- **Bug fixes from an audit:**
+  - Approval holes: `fs_search` matched secrets before masking them, recursion in `fs_list`/`fs_search` skipped the path policy, `sql_execute` dry-ran procedures and dynamic SQL a rollback can't undo, approvers saw `***` inside scripts, truncated previews could still be approved, and `service_set_start_type` let `demand` past the protected-service guard.
+  - Services: exit codes above 0x7FFFFFFF overflowed, dependents ignored the timeout, pending states failed at once, and `sc.exe` is replaced by native SCM calls (`ServiceControlManager`).
+  - IIS: the log reader dropped the newest lines of busy sites, recycling a stopped pool was misreported, and `appsettings_effective` ignored app pool and machine environment variables.
+  - Files: comment-only JSON objects were wiped on insert, `File.Replace` had no backup, Latin-1 files silently turned new characters into `?`, and a failed database migration was cached until recycle.
+- **appsettings:** `appsettings_set` changes a site's settings by key in the file that wins for each key (`appsettings.json` or the environment file), refuses when keys land in two files, and warns about environment variables that override them. `config_edit_json` does the same multi-key set and remove for any allowed JSON file. `JsonTextEditor` gained remove, array append, case-insensitive keys and a refusal for duplicate keys.
+- **IIS configuration:**
+  - `iis_app_pool_set` (Write; LocalSystem is Destructive) for identity, recycling, idle, memory, runtime, rapid-fail and IIS 10 environment variables.
+  - `iis_site_binding_add`, `iis_site_binding_set_certificate` and `iis_site_binding_remove` (Destructive) check clashes and the certificate (private key, dates, server-auth EKU, host name), then confirm or repair the HTTP.sys binding with `netsh`.
+  - `iis_aspnetcore_set` edits the `<aspNetCore>` element of web.config without touching the rest of the file. `iis_app_offline` writes or removes `app_offline.htm`. `iis_httperr_log` reads the HTTP.sys error log.
+- **Service configuration:** `service_set_config` (display name, description, account, program, dependencies), `service_set_recovery` (up to three actions, reset period, command, non-crash flag), `service_kill` for hung services, and `service_create` / `service_delete` (Destructive).
+  - A new program, LocalSystem, or a run-command recovery action needs the Destructive approval.
+  - Unquoted program paths with spaces and reboot recovery actions are refused.
+  - `service_kill` lists every service in the process and refuses shared processes unless asked, critical system processes and the MCP's own process. `service_delete` only removes stopped services nothing depends on, outside the Windows folder.
+- **Accounts:** app pools and services that run as a user account take `passwordSecret`, the name of a stored secret; no tool takes a password, and `sts-client-secret` is refused.
+
 ## Your setup outside the repo (STS admin)
 
 - **Create the client `windows-server-mcp`:**
