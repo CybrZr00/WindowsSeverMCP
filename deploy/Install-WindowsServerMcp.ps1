@@ -23,7 +23,8 @@
       - locks App_Data and appsettings.Production.json down to SYSTEM, Administrators and the service account;
       - creates or updates the app pool (No Managed Code, AlwaysRunning, no idle timeout, user profile loaded);
       - creates or updates the HTTPS site, binds the certificate in http.sys, and removes certificate
-        bindings an earlier install left behind;
+        bindings an earlier install left behind. Only the site's binding on -Port is managed: other HTTPS
+        bindings on the site (another host name or port added by hand) are kept, with their certificates;
       - registers the 'WindowsServerMcp' Event Log source;
       - creates or updates an inbound firewall rule;
       - with -InstallDesktopAgent only, registers the desktop agent's logon task.
@@ -119,6 +120,38 @@ function ConvertFrom-Binding($Binding) {
     }
 }
 
+# The HTTPS binding this script manages. A site can have more (another host name or port added by hand, for
+# example one a proxy forwards to), so take the one on $Port, preferring $HostName, else the site's only one.
+# $null when there is none, or when there are several and none is on $Port: then it cannot tell which.
+function Select-McpBinding($Bindings, [int] $Port, [string] $HostName) {
+    $https = @($Bindings | Where-Object { $_.Protocol -eq 'https' })
+    $onPort = @($https | Where-Object { $parsed = ConvertFrom-Binding $_; $parsed -and $parsed.Port -eq $Port })
+    $exact = @($onPort | Where-Object { (ConvertFrom-Binding $_).Host -eq $HostName.Trim() })
+    if ($exact.Count -gt 0) { return $exact[0] }
+    if ($onPort.Count -gt 0) { return $onPort[0] }
+    if ($https.Count -eq 1) { return $https[0] }
+    return $null
+}
+
+# Points the managed binding at $BindingInformation, replacing it when the port, host name or SNI changes,
+# and returns the http.sys endpoints the replaced one used. The site's other HTTPS bindings are left alone.
+function Set-McpBinding($Site, $Current, [string] $BindingInformation, [bool] $Sni) {
+    $stale = @()
+    if ($Current) {
+        $old = ConvertFrom-Binding $Current
+        if ($Current.BindingInformation -ne $BindingInformation -or -not $old -or $old.Sni -ne $Sni) {
+            if ($old) { $stale += $old.Endpoint }
+            $null = $Site.Bindings.Remove($Current)
+        }
+    }
+    if (-not @($Site.Bindings | Where-Object { $_.Protocol -eq 'https' -and $_.BindingInformation -eq $BindingInformation })) {
+        $added = $Site.Bindings.Add($BindingInformation, 'https')
+        $added.SslFlags = if ($Sni) { [Microsoft.Web.Administration.SslFlags]::Sni } else { [Microsoft.Web.Administration.SslFlags]::None }
+        Write-Host "    binding https $BindingInformation$(if ($Sni) { ' (SNI)' })"
+    }
+    return $stale
+}
+
 # http.sys certificate bindings, by endpoint: 'ipport=0.0.0.0:8443' or 'hostnameport=name:8443'.
 function Invoke-Netsh([string[]] $Arguments) {
     $output = & { $ErrorActionPreference = 'Continue'; netsh @Arguments 2>&1 } | Out-String
@@ -141,10 +174,23 @@ function Set-SslBinding([string] $Endpoint, [string] $Thumbprint) {
     if (-not $bound -or $bound.Thumbprint -ne $Thumbprint) { throw "http.sys did not take certificate $Thumbprint for $Endpoint." }
 }
 
+function Test-SubjectAlternativeName($Certificate) {
+    [bool]($Certificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' })
+}
+
 function Get-CertificateNames($Certificate) {
-    if ($Certificate.PSObject.Properties['DnsNameList']) {
+    # With a Subject Alternative Name extension, clients match only the names in it.
+    $hasSan = Test-SubjectAlternativeName $Certificate
+    if ($hasSan -and $Certificate.PSObject.Properties['DnsNameList']) {
         $names = @($Certificate.DnsNameList | ForEach-Object { $_.Unicode } | Where-Object { $_ })
         if ($names.Count -gt 0) { return $names }
+    }
+    # Without one they match the subject's common names, and a subject can have several (CN=a, CN=b).
+    if (-not $hasSan) {
+        $subject = $Certificate.SubjectName.Decode([System.Security.Cryptography.X509Certificates.X500DistinguishedNameFlags]::UseNewLines)
+        $commonNames = @($subject -split "`r?`n" | ForEach-Object { if ($_ -match '^\s*CN=(.+)$') { $Matches[1].Trim().Trim('"') } } |
+            Where-Object { $_ })
+        if ($commonNames.Count -gt 0) { return $commonNames }
     }
     return @($Certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::DnsName, $false))
 }
@@ -196,7 +242,12 @@ $manager = Get-IISServerManager
 $site = $manager.Sites[$SiteName]
 
 # On an update, keep the port and host name the site already has unless new ones are passed.
-$currentBinding = if ($site) { @($site.Bindings | Where-Object { $_.Protocol -eq 'https' }) | Select-Object -First 1 } else { $null }
+$currentBinding = if ($site) { Select-McpBinding $site.Bindings $Port $HostName } else { $null }
+$siteHttps = if ($site) { @($site.Bindings | Where-Object { $_.Protocol -eq 'https' }) } else { @() }
+if (-not $currentBinding -and $siteHttps.Count -gt 1) {
+    throw ("Site '$SiteName' has several HTTPS bindings and none on port ${Port}: " + (($siteHttps | ForEach-Object { $_.BindingInformation }) -join ', ') +
+        ". Pass -Port (and -HostName if several use it) for the one this MCP uses. To move the MCP to another port, remove its old binding in IIS Manager first.")
+}
 $current = if ($currentBinding) { ConvertFrom-Binding $currentBinding } else { $null }
 if ($current) {
     if (-not $PSBoundParameters.ContainsKey('Port')) { $Port = $current.Port }
@@ -243,6 +294,10 @@ if ($usages.Count -gt 0 -and $usages -notcontains '1.3.6.1.5.5.7.3.1') {
 if ($HostName -and -not (Test-CertificateName $certificateNames $HostName)) {
     throw ("Certificate $thumbprint is not valid for '$HostName'; it covers $($certificateNames -join ', '). " +
         "Pass a certificate for $HostName, or -HostName with a name this one covers. Certificates here:`n$(Format-CertificateChoices)")
+}
+if (-not (Test-SubjectAlternativeName $certificate)) {
+    Write-Warning ("Certificate $thumbprint has no Subject Alternative Name. Claude Code accepts it by its common name " +
+        "($($certificateNames -join ', ')), but browsers (Edge, Chrome) refuse it for any name, so /pair and the approval pages show a certificate error.")
 }
 # The address to give people: the host name, else the first name the certificate covers.
 $exactNames = @($certificateNames | Where-Object { $_ -notlike '`**' })
@@ -354,6 +409,7 @@ if ($poolCreated -or $accountCreated -or $ServiceAccountPassword -or $pool.Proce
 $bindingInformation = "*:${Port}:$HostName"
 if (-not $site) {
     $site = $manager.Sites.Add($SiteName, 'https', $bindingInformation, $InstallPath)
+    $currentBinding = Select-McpBinding $site.Bindings $Port $HostName
     Write-Host "    created site '$SiteName'"
 }
 $site.ServerAutoStart = $true
@@ -363,18 +419,11 @@ $rootApp.VirtualDirectories['/'].PhysicalPath = $InstallPath
 $rootApp.SetAttributeValue('preloadEnabled', $true)
 
 # IIS config holds the binding; http.sys holds its certificate, which is set (and checked) with netsh below.
-$staleEndpoints = @()
-foreach ($old in @($site.Bindings | Where-Object { $_.Protocol -eq 'https' })) {
-    $oldParsed = ConvertFrom-Binding $old
-    if ($old.BindingInformation -ne $bindingInformation -or -not $oldParsed -or $oldParsed.Sni -ne [bool]$HostName) {
-        if ($oldParsed) { $staleEndpoints += $oldParsed.Endpoint }
-        $site.Bindings.Remove($old)
-    }
-}
-if (-not @($site.Bindings | Where-Object { $_.Protocol -eq 'https' })) {
-    $newBinding = $site.Bindings.Add($bindingInformation, 'https')
-    $newBinding.SslFlags = if ($HostName) { [Microsoft.Web.Administration.SslFlags]::Sni } else { [Microsoft.Web.Administration.SslFlags]::None }
-    Write-Host "    binding https $bindingInformation$(if ($HostName) { ' (SNI)' })"
+$staleEndpoints = @(Set-McpBinding $site $currentBinding $bindingInformation ([bool]$HostName))
+$keptEndpoints = @($site.Bindings | Where-Object { $_.Protocol -eq 'https' } | ForEach-Object { ConvertFrom-Binding $_ } |
+    Where-Object { $_ } | ForEach-Object { $_.Endpoint })
+foreach ($kept in @($site.Bindings | Where-Object { $_.Protocol -eq 'https' -and $_.BindingInformation -ne $bindingInformation })) {
+    Write-Host "    kept https $($kept.BindingInformation) (not managed by this script)"
 }
 $manager.CommitChanges()
 
@@ -383,10 +432,10 @@ Set-SslBinding -Endpoint $endpoint -Thumbprint $thumbprint
 Write-Host "    $thumbprint ($($certificate.Subject))"
 # Certificate bindings an earlier install of this site left behind (another host name or port, or the
 # catch-all 0.0.0.0 one when the site now uses SNI) would serve the old certificate. Remove those that
-# no other site uses.
+# no other site, and none of this site's other bindings, uses.
 $leftoverCandidates = @($staleEndpoints) + @(if ($HostName) { "ipport=0.0.0.0:$Port" })
 foreach ($stale in ($leftoverCandidates | Select-Object -Unique)) {
-    if ($stale -eq $endpoint -or $otherEndpoints -contains $stale) { continue }
+    if ($stale -eq $endpoint -or $otherEndpoints -contains $stale -or $keptEndpoints -contains $stale) { continue }
     $leftover = Get-SslBinding $stale
     if ($leftover -and $leftover.AppId -eq $iisAppId) {
         $result = Invoke-Netsh @('http', 'delete', 'sslcert', $stale)
@@ -460,7 +509,7 @@ catch {
 Write-Step 'Checking the site the way a browser would'
 $test = Join-Path $PSScriptRoot 'Test-WindowsServerMcp.ps1'
 if (-not (Test-Path $test)) { throw "$test is missing; it comes in the package zip next to this script." }
-& $test -SiteName $SiteName -ExpectedThumbprint $thumbprint -TimeoutSeconds 60
+& $test -SiteName $SiteName -Port $Port -HostName $HostName -ExpectedThumbprint $thumbprint -TimeoutSeconds 60
 if ($LASTEXITCODE -ne 0) {
     throw 'The site is installed, but the check failed: see the FAIL lines above. After fixing them, run .\Test-WindowsServerMcp.ps1 to check again.'
 }
