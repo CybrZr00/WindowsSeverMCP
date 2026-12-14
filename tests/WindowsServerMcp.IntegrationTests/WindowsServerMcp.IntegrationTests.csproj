@@ -6,6 +6,7 @@
     <OutputType>Exe</OutputType>
     <!-- The desktop agent tests show a small WinForms window to drive through UI Automation. -->
     <UseWindowsForms>true</UseWindowsForms>
+    <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
 
   <ItemGroup>

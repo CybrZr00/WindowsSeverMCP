@@ -1,17 +1,43 @@
 <Solution>
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+  </Configurations>
   <Folder Name="/src/">
-    <Project Path="src/WindowsServerMcp.Core/WindowsServerMcp.Core.csproj" />
-    <Project Path="src/WindowsServerMcp.Desktop.Protocol/WindowsServerMcp.Desktop.Protocol.csproj" />
-    <Project Path="src/WindowsServerMcp.DesktopAgent/WindowsServerMcp.DesktopAgent.csproj" />
-    <Project Path="src/WindowsServerMcp.Host/WindowsServerMcp.Host.csproj" />
-    <Project Path="src/WindowsServerMcp.Tools.Browser/WindowsServerMcp.Tools.Browser.csproj" />
-    <Project Path="src/WindowsServerMcp.Tools.Desktop/WindowsServerMcp.Tools.Desktop.csproj" />
-    <Project Path="src/WindowsServerMcp.Tools.Iis/WindowsServerMcp.Tools.Iis.csproj" />
-    <Project Path="src/WindowsServerMcp.Tools.Sql/WindowsServerMcp.Tools.Sql.csproj" />
-    <Project Path="src/WindowsServerMcp.Tools.Windows/WindowsServerMcp.Tools.Windows.csproj" />
+    <Project Path="src/WindowsServerMcp.Core/WindowsServerMcp.Core.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="src/WindowsServerMcp.Desktop.Protocol/WindowsServerMcp.Desktop.Protocol.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="src/WindowsServerMcp.DesktopAgent/WindowsServerMcp.DesktopAgent.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="src/WindowsServerMcp.Host/WindowsServerMcp.Host.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="src/WindowsServerMcp.Tools.Browser/WindowsServerMcp.Tools.Browser.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="src/WindowsServerMcp.Tools.Desktop/WindowsServerMcp.Tools.Desktop.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="src/WindowsServerMcp.Tools.Iis/WindowsServerMcp.Tools.Iis.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="src/WindowsServerMcp.Tools.Sql/WindowsServerMcp.Tools.Sql.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="src/WindowsServerMcp.Tools.Windows/WindowsServerMcp.Tools.Windows.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
   </Folder>
   <Folder Name="/tests/">
-    <Project Path="tests/WindowsServerMcp.IntegrationTests/WindowsServerMcp.IntegrationTests.csproj" />
-    <Project Path="tests/WindowsServerMcp.Tests/WindowsServerMcp.Tests.csproj" />
+    <Project Path="tests/WindowsServerMcp.IntegrationTests/WindowsServerMcp.IntegrationTests.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
+    <Project Path="tests/WindowsServerMcp.Tests/WindowsServerMcp.Tests.csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </Project>
   </Folder>
 </Solution>

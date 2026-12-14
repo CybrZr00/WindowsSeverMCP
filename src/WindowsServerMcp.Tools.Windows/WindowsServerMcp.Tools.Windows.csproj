@@ -4,6 +4,7 @@
     <RootNamespace>WindowsServerMcp.Tools.Windows</RootNamespace>
     <!-- LibraryImport (kernel32 memory/CPU) generates unsafe marshalling code. -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
 
   <ItemGroup>

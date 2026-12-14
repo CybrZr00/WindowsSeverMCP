@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <RootNamespace>WindowsServerMcp.Tools.Browser</RootNamespace>
+    <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
 
   <ItemGroup>

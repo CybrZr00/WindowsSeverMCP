@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <RootNamespace>WindowsServerMcp.Desktop.Protocol</RootNamespace>
+    <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
 
 </Project>

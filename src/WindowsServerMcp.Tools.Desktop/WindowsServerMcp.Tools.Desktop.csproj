@@ -4,6 +4,7 @@
     <RootNamespace>WindowsServerMcp.Tools.Desktop</RootNamespace>
     <!-- LibraryImport (WTS session enumeration, pipe server process checks). -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
 
   <ItemGroup>
