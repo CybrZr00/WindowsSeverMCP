@@ -245,7 +245,9 @@ Run the console host from an elevated terminal to try those tools.
    ```
 
    Leave out `-CertificateThumbprint` to get a list of the usable certificates on the server. `-HostName`
-   is optional: with it the site only answers for that name (SNI), and the certificate must cover it.
+   is optional: with it the site only answers for that name (SNI), and the certificate must cover it (in
+   its Subject Alternative Names, or in its common names if it has none; browsers refuse a certificate
+   without Subject Alternative Names, but Claude Code accepts it).
 
    Before it changes anything, the script checks the certificate and that no other program or site uses the
    port. Then it:
@@ -262,7 +264,9 @@ Run the console host from an elevated terminal to try those tools.
 
    Re-run the installer to update in place. Settings you do not pass again (port, host name, certificate,
    firewall addresses, desktop agent) keep their current values. It leaves `App_Data` and
-   `appsettings.Production.json` untouched.
+   `appsettings.Production.json` untouched. It manages only the site's HTTPS binding on its port: other
+   HTTPS bindings you added to the site (another host name or port, for example one a proxy forwards to)
+   are kept, with their certificates. If the site has several and none is on 8443, pass `-Port`.
 4. Edit `appsettings.Production.json` on the server to add allowed client ranges and adjust the policy.
 5. Store the STS client secret, encrypted with machine DPAPI under `App_Data`. From an elevated prompt
    in the install folder:

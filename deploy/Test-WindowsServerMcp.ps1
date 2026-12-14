@@ -12,6 +12,13 @@
     Install-WindowsServerMcp.ps1 runs it at the end. Run it yourself any time, elevated, from the folder
     you extracted the package into. It exits with code 1 if any check fails.
 
+.PARAMETER Port
+    The port of the binding to check, when the site has more than one HTTPS binding (another host name or
+    port added by hand). Without a binding on it, the first HTTPS binding is checked.
+
+.PARAMETER HostName
+    The host name of the binding to check, when more than one HTTPS binding uses the port.
+
 .PARAMETER ExpectedThumbprint
     The certificate the site should serve. Without it, the served certificate is compared with the one
     bound in http.sys.
@@ -22,6 +29,8 @@
 [CmdletBinding()]
 param(
     [string] $SiteName = 'WindowsServerMcp',
+    [ValidateRange(1, 65535)] [int] $Port = 8443,
+    [string] $HostName = '',
     [string] $ExpectedThumbprint,
     [ValidateRange(5, 300)] [int] $TimeoutSeconds = 20
 )
@@ -54,6 +63,18 @@ function ConvertFrom-Binding($Binding) {
     }
 }
 
+# The HTTPS binding the MCP is installed on: the one on $Port, preferring $HostName, else the site's only one.
+# $null when there is none, or when there are several and none is on $Port.
+function Select-McpBinding($Bindings, [int] $Port, [string] $HostName) {
+    $https = @($Bindings | Where-Object { $_.Protocol -eq 'https' })
+    $onPort = @($https | Where-Object { $parsed = ConvertFrom-Binding $_; $parsed -and $parsed.Port -eq $Port })
+    $exact = @($onPort | Where-Object { (ConvertFrom-Binding $_).Host -eq $HostName.Trim() })
+    if ($exact.Count -gt 0) { return $exact[0] }
+    if ($onPort.Count -gt 0) { return $onPort[0] }
+    if ($https.Count -eq 1) { return $https[0] }
+    return $null
+}
+
 # The certificate http.sys serves for an endpoint ('ipport=0.0.0.0:8443' or 'hostnameport=name:8443').
 function Get-SslBinding([string] $Endpoint) {
     $output = & { $ErrorActionPreference = 'Continue'; netsh http show sslcert $Endpoint 2>&1 } | Out-String
@@ -72,9 +93,18 @@ function Find-Certificate([string] $Thumbprint) {
 }
 
 function Get-CertificateNames($Certificate) {
-    if ($Certificate.PSObject.Properties['DnsNameList']) {
+    # With a Subject Alternative Name extension, clients match only the names in it.
+    $hasSan = [bool]($Certificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' })
+    if ($hasSan -and $Certificate.PSObject.Properties['DnsNameList']) {
         $names = @($Certificate.DnsNameList | ForEach-Object { $_.Unicode } | Where-Object { $_ })
         if ($names.Count -gt 0) { return $names }
+    }
+    # Without one they match the subject's common names, and a subject can have several (CN=a, CN=b).
+    if (-not $hasSan) {
+        $subject = $Certificate.SubjectName.Decode([System.Security.Cryptography.X509Certificates.X500DistinguishedNameFlags]::UseNewLines)
+        $commonNames = @($subject -split "`r?`n" | ForEach-Object { if ($_ -match '^\s*CN=(.+)$') { $Matches[1].Trim().Trim('"') } } |
+            Where-Object { $_ })
+        if ($commonNames.Count -gt 0) { return $commonNames }
     }
     return @($Certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::DnsName, $false))
 }
@@ -210,14 +240,23 @@ if (-not $site) {
     Write-Failure "IIS has no site named '$SiteName'. Run Install-WindowsServerMcp.ps1."
     exit 1
 }
-$binding = @($site.Bindings | Where-Object { $_.Protocol -eq 'https' }) | Select-Object -First 1
+$binding = Select-McpBinding $site.Bindings $Port $HostName
 $parsed = if ($binding) { ConvertFrom-Binding $binding } else { $null }
+$siteHttps = @($site.Bindings | Where-Object { $_.Protocol -eq 'https' })
+if (-not $binding -and $siteHttps.Count -gt 1) {
+    Write-Failure ("Site '$SiteName' has several HTTPS bindings and none on port ${Port}: " + (($siteHttps | ForEach-Object { $_.BindingInformation }) -join ', ') +
+        '. Pass -Port (and -HostName if several use it) for the one this MCP uses.')
+    exit 1
+}
 if (-not $parsed) {
     Write-Failure "Site '$SiteName' has no https binding. Re-run Install-WindowsServerMcp.ps1 with -CertificateThumbprint."
     exit 1
 }
 $port = $parsed.Port
 Write-Detail "Binding: https $($binding.BindingInformation)$(if ($parsed.Sni) { ' (SNI: only requests for this host name)' } else { ' (any host name)' })"
+foreach ($other in @($site.Bindings | Where-Object { $_.Protocol -eq 'https' -and $_.BindingInformation -ne $binding.BindingInformation })) {
+    Write-Detail "Also on this site: https $($other.BindingInformation) (not checked)"
+}
 
 $siteState = try { "$($site.State)" } catch { 'unknown' }
 if ($siteState -eq 'Started') { Write-Pass 'The site is started.' }

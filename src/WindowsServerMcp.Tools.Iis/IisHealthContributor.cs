@@ -56,29 +56,7 @@ public sealed class IisHealthContributor(IisManager iis, IisLogReader logs, IOpt
         var expiryDays = options.CurrentValue.Health.CertificateExpiryWarningDays;
         foreach (var site in sites)
         {
-            if (site.AutoStart && !site.State.Equals("Started", StringComparison.OrdinalIgnoreCase))
-            {
-                issues.Add(new HealthIssue(HealthSeverity.Warning, $"Site '{site.Name}' is {site.State} (it is set to start automatically)."));
-            }
-
-            foreach (var binding in site.Bindings.Where(b => b.Protocol == "https"))
-            {
-                if (binding.Certificate is { } cert)
-                {
-                    if (cert.DaysLeft < 0)
-                    {
-                        issues.Add(new HealthIssue(HealthSeverity.Critical, $"Site '{site.Name}' binding {binding.BindingInformation} uses an EXPIRED certificate ({cert.Subject}, expired {cert.NotAfter:d})."));
-                    }
-                    else if (cert.DaysLeft <= expiryDays)
-                    {
-                        issues.Add(new HealthIssue(HealthSeverity.Warning, $"Site '{site.Name}' binding {binding.BindingInformation} certificate expires in {cert.DaysLeft} day(s) ({cert.Subject}, {cert.NotAfter:d})."));
-                    }
-                }
-                else if (binding.CertificateNote is { } note && !note.Contains("Central", StringComparison.Ordinal))
-                {
-                    issues.Add(new HealthIssue(HealthSeverity.Critical, $"Site '{site.Name}' binding {binding.BindingInformation}: {note}"));
-                }
-            }
+            issues.AddRange(SiteIssues(site, expiryDays));
         }
 
         foreach (var pool in pools)
@@ -96,6 +74,44 @@ public sealed class IisHealthContributor(IisManager iis, IisLogReader logs, IOpt
         var poolsStarted = pools.Count(p => p.State.Equals("Started", StringComparison.OrdinalIgnoreCase));
         var summary = $"IIS {iis.Version}: {started}/{sites.Count} sites started, {poolsStarted}/{pools.Count} app pools started.";
         return Task.FromResult(HealthSection.FromIssues(Name, summary, issues));
+    }
+
+    /// <summary>
+    /// A site that should be running but is not, and its HTTPS certificates. A site that is stopped and not set to
+    /// start automatically has been switched off on purpose, so its certificates are not checked: nothing is served
+    /// with them. A stopped site that is set to start automatically is still checked, because it is meant to come back.
+    /// </summary>
+    internal static IEnumerable<HealthIssue> SiteIssues(IisSiteSummary site, int expiryDays)
+    {
+        var started = site.State.Equals("Started", StringComparison.OrdinalIgnoreCase);
+        if (site.AutoStart && !started)
+        {
+            yield return new HealthIssue(HealthSeverity.Warning, $"Site '{site.Name}' is {site.State} (it is set to start automatically).");
+        }
+
+        if (!started && !site.AutoStart)
+        {
+            yield break;
+        }
+
+        foreach (var binding in site.Bindings.Where(b => b.Protocol == "https"))
+        {
+            if (binding.Certificate is { } cert)
+            {
+                if (cert.DaysLeft < 0)
+                {
+                    yield return new HealthIssue(HealthSeverity.Critical, $"Site '{site.Name}' binding {binding.BindingInformation} uses an EXPIRED certificate ({cert.Subject}, expired {cert.NotAfter:d}).");
+                }
+                else if (cert.DaysLeft <= expiryDays)
+                {
+                    yield return new HealthIssue(HealthSeverity.Warning, $"Site '{site.Name}' binding {binding.BindingInformation} certificate expires in {cert.DaysLeft} day(s) ({cert.Subject}, {cert.NotAfter:d}).");
+                }
+            }
+            else if (binding.CertificateNote is { } note && !note.Contains("Central", StringComparison.Ordinal))
+            {
+                yield return new HealthIssue(HealthSeverity.Critical, $"Site '{site.Name}' binding {binding.BindingInformation}: {note}");
+            }
+        }
     }
 
     private IEnumerable<HealthIssue> ServerErrorSpikes(IReadOnlyList<IisSiteSummary> sites, CancellationToken cancellationToken)
